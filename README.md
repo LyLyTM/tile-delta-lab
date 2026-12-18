@@ -22,11 +22,12 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 48 test
+python3 -m unittest discover -s tests      # 60 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
 python3 benchmarks/bench_simplex_flow.py   # ~80 giây, bảng khôi phục posterior simplex
+python3 benchmarks/bench_phase_moe.py      # ~100 giây, bảng expert explosion theo pha
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -245,6 +246,64 @@ bao affine phát hiện ở 1% FPR: shift 0,02→0,068, 0,05→0,684, 0,10→1,0
 Muốn open-set phải đo phần dư, không nhìn posterior.
 
 
+## v0.5.0 — Expert explosion và pha khử nhiễu (Phase-MoE-style)
+
+Phase-MoE (arXiv:2612.27657, 16/12/2026): trong block diffusion LM, mỗi
+token chỉ chọn vài expert nhưng cả block/batch kích hoạt gần hết pool —
+trọng số phải stream HBM→SRAM nên decode nghẽn bộ nhớ. Tác giả giới hạn
+pool expert theo pha khử nhiễu (số token còn mask) khi huấn luyện và gom
+request cùng pha khi suy luận: Top-128 giảm 44,9% expert phân biệt, kernel
+latency −31,8%, throughput +7,3% so FCFS. Repo mô phỏng router tổng hợp
+(E=256 expert, k=8/token, 16 pha; điểm = độ phổ biến − ((pha−μ)/width)² +
+bias nội dung + nhiễu token), đo expert phân biệt/batch và regret điểm
+router so routing tự do — cái giá chất lượng mà huấn luyện dưới ràng buộc
+phải mua lại.
+
+**1. Vụ nổ là tổ hợp thuần.** Routing đều độc lập có dạng đóng
+E·(1−((E−k)/E)^N): 32 token đã chạm 163/256 expert, 128 token 252/256.
+Router tương quan theo pha làm chậm nhưng không chặn: cùng pha 32 token
+chạm ~63, 512 token ~110; trộn pha (FCFS) 512 token chạm 243/256 (95%).
+Mỗi token thưa không có nghĩa batch thưa.
+
+**2. Cái chặn vụ nổ trong một block là tương quan, không phải k.** Giảm
+nhiễu token σ 1,0→0,3: distinct 32 token 62,6→24,3. Thu hẹp width pha
+3→1,5: 62,6→48,0. Bias nội dung chung của request càng mạnh càng gom
+(content σ 0→1,5: 80,1→41,5). Mất hẳn tín hiệu pha (width→∞): 123,7 —
+gấp đôi mặc định.
+
+**3. Gom pha một mình đã ăn gần hết phần thưởng.** Batch 16 request × 32
+token: FCFS distinct 241,4 (94% pool); gom theo pha 123,5 (**−48,8%**,
+regret 0); gom pha + pool128 116,5 (−51,7%, regret ≈0); pool96 100,8
+(−58,3%, regret 0,020); pool64 72,4 (−70,0%, regret 0,069); pool32 37,9
+(−84,3%, regret 0,274). Ngược lại pool128 mà vẫn FCFS: 240,6 — **giới hạn
+pool không gom pha thì vô dụng**, vì mỗi pha mang pool riêng của nó vào
+batch. Thứ tự đúng: scheduler trước, ràng buộc router sau. (Số của tác
+giả −44,9%/−56,2% cùng cỡ với mô phỏng này dù router tổng hợp.)
+
+**4. Pool kề pha chồng lấn mạnh — đó là lý do gom pha chạy.** Pool128:
+pha kề chồng 0,931, cách 2 pha 0,854, cách 8 pha 0,249 (ngẫu nhiên
+0,500). Pool32: kề 0,754, cách 8 pha 0,000. Gom "pha gần" chứ không cần
+"pha bằng nhau".
+
+**5. Cửa sổ nhìn trước của scheduler: mean wait bảo toàn.** Hàng đợi quá
+tải (24 đến/step, phục vụ batch 16/step): cửa sổ 16 (FCFS) distinct
+242,9; cửa sổ 64 distinct 133,8; cửa sổ 128: 127,5 rồi bão hòa. Mean wait
+giữ nguyên 10,00 step ở mọi cửa sổ (work-conserving, batch cố định —
+cửa sổ chỉ phân phối lại thời gian chờ), max wait 20→24. Cái giá của gom
+pha là đuôi chờ, không phải trung bình.
+
+**6. Latency: đảo ngược số của tác giả.** Mô hình fixed + distinct·load +
+token·k·compute: tỉ lệ load/compute 0,5→50 cho speedup gom-pha+pool128
+1,015×→1,629×. −44,9% distinct mua −31,8% kernel latency hàm ý nạp trọng
+số chiếm 0,708 kernel; cặp số Top-96 (−56,2%→−38,5%) hàm ý 0,685 — hai
+ước lượng khớp nhau, kernel MoE của họ đúng là nghẽn nạp trọng số.
+
+**7. Độ phổ biến lệch cũng chặn vụ nổ — miễn phí nhưng không đủ.** Tăng
+σ phổ biến 0→2: FCFS distinct 253,0→120,6 ngay cả không gom pha (router
+tự tập trung vào expert hot). Nhưng gom pha + pool128 vẫn thắng ở mọi
+mức (122,8→67,0) và regret ~0: hai cơ chế cộng dồn chứ không thay nhau.
+
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -270,8 +329,12 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   posterior dạng đóng + least squares KKT, decoder chiếu/clip/làm sắc,
   phần dư open-set, metric khôi phục.
 - `benchmarks/bench_simplex_flow.py` — 7 bảng khôi phục posterior.
-- `tests/` — 48 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
-  + 14 simplex-flow).
+- `tile_delta/phase_moe.py` — router MoE theo pha khử nhiễu, chiến lược
+  FCFS/gom pha/pool giới hạn, scheduler cửa sổ nhìn trước, mô hình latency
+  nạp trọng số + đảo ngược số liệu công bố.
+- `benchmarks/bench_phase_moe.py` — 7 bảng expert explosion ở trên.
+- `tests/` — 60 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+  + 14 simplex-flow + 12 phase-moe).
 
 ## Nguồn
 
@@ -291,3 +354,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   Matching, arXiv:2612.28154 (nộp 17/12/2026). Số liệu MNIST/CIFAR-10 là
   của tác giả công bố; repo này chỉ mô phỏng ánh xạ khôi phục posterior
   trên posterior tổng hợp, không huấn luyện flow nào.
+- Phase-MoE: A Co-Design to Bound the Expert Explosion in Block Diffusion
+  Language Models, arXiv:2612.27657 (nộp 16/12/2026). Số liệu −44,9%
+  distinct / −31,8% kernel latency / +7,3% throughput là của tác giả công
+  bố; repo này chỉ mô phỏng tổ hợp routing/scheduling trên router tổng
+  hợp, regret điểm router là proxy chất lượng chứ không phải perplexity.

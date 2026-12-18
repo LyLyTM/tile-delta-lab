@@ -60,7 +60,25 @@ from .trace_events import (
     link_anchors,
 )
 
-__version__ = "0.4.0"
+from .phase_moe import (
+    BatchMetrics,
+    Request,
+    Router,
+    RouterConfig,
+    ScheduleMetrics,
+    evaluate_serving,
+    expected_distinct_uniform,
+    implied_load_share,
+    kernel_latency,
+    make_request,
+    make_router,
+    pool_overlap,
+    route_request,
+    route_token,
+    simulate_scheduler,
+)
+
+__version__ = "0.5.0"
 
 __all__ = [
     "DetectorConfig",
