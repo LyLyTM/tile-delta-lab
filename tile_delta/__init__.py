@@ -90,6 +90,25 @@ from .reanchor import (
     run_strategy,
     spearman,
 )
+from .cluster_attention import (
+    Cluster,
+    RetrievalResult,
+    aggregate as aggregate_values,
+    attention_output,
+    bytes_fetched,
+    estimate_first,
+    estimate_second_diag,
+    estimate_second_full,
+    estimate_weighted,
+    exact_score,
+    exact_weighted,
+    implied_fixed_share,
+    log_ratio,
+    make_cluster,
+    make_query,
+    rank_clusters,
+    retrieval_sweep,
+)
 from .decision_router import (
     Case,
     DecisionConfig,
@@ -114,7 +133,7 @@ from .decision_router import (
     utilities_from_state,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "DetectorConfig",

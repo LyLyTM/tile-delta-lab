@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 92 test
+python3 -m unittest discover -s tests      # 108 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -30,6 +30,7 @@ python3 benchmarks/bench_simplex_flow.py   # ~80 giây, bảng khôi phục post
 python3 benchmarks/bench_phase_moe.py      # ~100 giây, bảng expert explosion theo pha
 python3 benchmarks/bench_decision_router.py # ~45 giây, bảng hiệu chuẩn/abstain decision router
 python3 benchmarks/bench_reanchor.py        # ~20 giây, bảng tái neo thích ứng DARC-style
+python3 benchmarks/bench_cluster_attention.py # ~38 giây, bảng ước lượng attention cụm bậc hai
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -433,6 +434,77 @@ tốc, thích ứng τ=0,05 tốn 74,2 lần, lệch tối đa 0,016 so cố đ�
 định ≈16,7% tổng; 3,0× ở 0,25 hàm ý ≈11,1% — phần không bỏ qua được
 (solver, scheduling, decode) vẫn là trần, như mọi cache.
 
+## v0.8.0 — Ước lượng attention cụm bậc hai (RetroInferV2-style)
+
+RetroInferV2 (arXiv:2612.25912, 16/12/2026) là sparse attention theo
+cụm KV: token quan trọng truy xuất chính xác, cụm còn lại ước lượng
+từ centroid; bản V2 thêm hiệu chỉnh Taylor bậc hai bằng phương sai
+đường chéo của cụm, không lấy thêm token nào. Tác giả báo khoảng
+cách accuracy tới full attention hẹp hơn 30% trên RULER và 80% trên
+LongBench, latency attention giảm tối đa 81,7% (kernel hợp nhất),
+throughput đỉnh +67% so RetroInfer gốc. Repo mô phỏng cơ chế trên
+cụm key tổng hợp: đại lượng một cụm đóng góp là Σexp(q·kᵢ), ước
+lượng bậc nhất n·exp(q·μ), bậc hai nhân thêm exp(½Σqⱼ²Varⱼ), đối
+chiếu exact, 30 seed/ô trừ khi ghi khác.
+
+**1. Bậc nhất luôn thiếu, và thiếu đúng ½ phương sai hình chiếu.**
+Log(ước lượng/exact) bậc nhất: σ=0,25 là −0,031, σ=1 là −0,490,
+σ=2 là −1,935 — khớp −½σ²|q|² (Jensen). Bậc hai đưa về +0,001 /
++0,010 / +0,064 trên key Gaussian độc lập: hiệu chỉnh gần như xóa
+sạch bias, cái còn lại là nhiễu mẫu (sd 0,003 → 0,342 theo σ) và
+một bias dương nhỏ vì log của trung bình khác trung bình của log.
+Nhiệt độ query và độ trải cụm là cùng một núm: |q| gấp đôi tương
+đương σ gấp đôi, mọi số liệu trùng nhau từng chữ số.
+
+**2. Phương sai đường chéo mù trước tương quan dọc hướng query.**
+Key equicorrelated ρ, q thẳng hàng nhân tố chung, σ=0,3: bậc nhất
+−0,045 (ρ=0) → −1,259 (ρ=0,9); hiệu chỉnh đường chéo chỉ kéo được
+tới −1,216 vì nó nhìn thấy σ²=0,09 trong khi phương sai hình chiếu
+thật là σ²(1+ρ(d−1))≈2,52. Hiệu chỉnh hiệp phương sai đầy đủ
+qᵀΣq về đúng ~0,000 mọi ρ — nhưng tốn d² số/cụm thay 2d. Cụm KV
+thật mà có hướng trội thẳng hàng query thì bậc hai đường chéo gần
+như không cứu được gì; nó chỉ đúng khi cụm gần đẳng hướng theo
+hướng q.
+
+**3. Hình dạng cụm quyết định dấu sai số còn lại.** Cùng phương
+sai, q tập trung một tọa độ, σ=1,5: Gaussian bậc hai +0,000,
+hai điểm (đa mode) **+0,267** và uniform +0,182 — phân phối bị
+chặn thì cosh(a) < exp(a²/2) nên hiệu chỉnh vượt lố; lệch phải
+(exponential đã tâm hóa) **−2,203** — đuôi nặng làm vài token cực
+trị chi phối tổng mà moment bậc hai không thấy. Nhưng q trải đều
+32 tọa độ thì CLT xóa gần hết khác biệt hình dạng (hai điểm còn
++0,042, lệch còn −0,078): hiệu chỉnh Taylor sống nhờ hình chiếu
+q·δ gần Gaussian, và điều đó đúng khi q không tập trung.
+
+**4. Cụm lớn tự trung bình, cụm nhỏ thì nhiễu chi phối.** σ=1,5:
+sd log-ratio bậc hai n=16 là 0,387, n=64 là 0,209, n=256 là 0,141,
+n=1024 là 0,062, mean dương +0,02–0,05 mọi n. Gộp cụm để giảm chi
+phí tóm tắt thì σ cụm tăng (bias bậc nhất tệ đi) nhưng ước lượng
+bậc hai ổn định hơn — hai lực ngược nhau, điểm ngọt nằm ở cụm đủ
+lớn để tự trung bình nhưng đủ chặt để hình chiếu còn nhỏ.
+
+**5. Sửa mẫu số mà không sửa tử số là sửa nửa vời.** Value tương
+quan với độ lệch key (value_corr): lỗi đầu ra attention khi chỉ
+hiệu chỉnh điểm số rồi nhân value trung bình là 0,059 / 0,175 /
+0,354 / 0,711 ở value_corr 0/1/2/4; thêm số hạng hiệp phương sai
+value–key Cov(v, q·δ) kéo xuống 0,031 / 0,035 / 0,040 / 0,059.
+Token được chú ý nhiều mà value cũng lệch hệ thống thì centroid
+value là ước lượng sai có hệ thống, không phải nhiễu.
+
+**6. Bậc hai thắng cả ở xếp hạng truy xuất.** 64 cụm × 128 token,
+độ trải trộn, fetch cụm điểm cao nhất: fetch 0% lỗi đầu ra bậc
+nhất 0,0359 / bậc hai 0,0349 nhưng log sai số điểm tổng −0,581 so
+−0,005; fetch 12,5% lỗi 0,0270 so 0,0166; fetch 25% là 0,0172 so
+0,0100; fetch 50% là 0,0116 so 0,0049. Bậc nhất đánh giá thấp hệ
+thống cụm trải rộng nên xếp hạng truy xuất của nó bỏ sót đúng cụm
+cần fetch; bậc hai sửa cả thứ hạng lẫn phần còn lại. Chi phí tóm
+tắt gần như miễn phí (centroid + phương sai đường chéo = 0,8% KV
+đầy đủ ở 8.192 token/d=128/64 cụm), fetch mới là chi phí thật.
+Đảo ngược con số tác giả: latency giảm 81,7% = nhanh 5,46×; nếu
+fetch 5/10/15% token thì phần chi phí cố định hàm ý là 14,0% /
+9,2% / 3,9% — trần Amdahl nằm ở phần không bỏ qua được, như mọi
+sparse attention.
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -471,8 +543,14 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   định/thích ứng theo phơi nhiễm hiệu chuẩn defect, tín hiệu định tuyến
   Spearman, đảo ngược speedup.
 - `benchmarks/bench_reanchor.py` — 8 bảng tái neo thích ứng ở trên.
-- `tests/` — 92 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
-  + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor).
+- `tile_delta/cluster_attention.py` — cụm key tổng hợp (hình dạng,
+  tương quan, value-key correlation), ước lượng điểm attention bậc
+  nhất/bậc hai đường chéo/đầy đủ, truy xuất hybrid, mô hình chi phí
+  byte + đảo ngược speedup.
+- `benchmarks/bench_cluster_attention.py` — 8 bảng ước lượng cụm ở trên.
+- `tests/` — 108 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+  + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
+  + 16 cluster-attention).
 
 ## Nguồn
 
@@ -508,3 +586,9 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   liệu ρ=0,95 / 2,4–3,0× / giảm 59–70% năng lượng là của tác giả công
   bố; repo này chỉ mô phỏng cơ chế tái neo trên trường ODE tổng hợp,
   không chạy world model thật.
+- RetroInferV2: A Faster and More Accurate Sparse Attention Engine
+  via Second-Order Estimation and GPU-Centric Fused Execution,
+  arXiv:2612.25912 (nộp 16/12/2026). Số liệu hẹp khoảng cách
+  30%/80%, latency −81,7%, throughput +67% là của tác giả công bố;
+  repo này chỉ mô phỏng cơ chế ước lượng cụm trên key tổng hợp,
+  không chạy LLM hay kernel GPU nào.
