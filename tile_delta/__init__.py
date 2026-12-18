@@ -314,7 +314,25 @@ from .delta_softmax import (
     survival_after,
 )
 
-__version__ = "0.17.0"
+from .ark_routing import (
+    ROUTERS as ARK_ROUTERS,
+    ArkConfig,
+    Metrics as ArkMetrics,
+    decode_frac_formula,
+    evaluate as evaluate_ark_routing,
+    generate_stream as generate_ark_stream,
+    implied_retain_for_memory,
+    implied_retain_for_speedup,
+    layer_memory,
+    linear_interference,
+    memory_frac_formula,
+    needle_ceiling,
+    retained_indices as ark_retained_indices,
+    router_auc,
+    run_many as run_ark_routing_many,
+)
+
+__version__ = "0.18.0"
 
 __all__ = [
     "DetectorConfig",

@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 273 test
+python3 -m unittest discover -s tests      # 296 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -40,6 +40,7 @@ python3 benchmarks/bench_shortlist_correction.py # ~10 giây, bảng sửa seria
 python3 benchmarks/bench_null_expert.py       # ~6 giây, bảng null expert MoE
 python3 benchmarks/bench_tool_kv.py           # ~14 giây, bảng forecast-overlap KV
 python3 benchmarks/bench_delta_softmax.py     # ~70 giây, bảng xóa chọn lọc theo khóa
+python3 benchmarks/bench_ark_routing.py       # ~35 giây, bảng định tuyến kernel Ark
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -1122,6 +1123,106 @@ phải ghi đè/đóng một token cũ. Con số của tác giả khả thi đú
 vẹn sang ngữ cảnh văn bản mới.
 
 
+## v0.18.0 — Định tuyến kernel theo token giữa KV cache và state hồi quy (Ark-style)
+
+Attention Routing Kernels (Ark, arXiv:2612.06276 "Not Every Token
+Deserves Softmax", nộp 03/12/2026) chọn kernel attention riêng cho
+từng token, ở từng layer và KV group: router học được gửi mỗi token
+vào đúng một trong hai bộ nhớ — token cần kernel exponential ở lại KV
+cache, còn lại gấp vào recurrent state kích thước cố định — và mọi
+query đọc cả hai. Tác giả báo model 400M–2B cạnh tranh Transformer với
+bộ nhớ ít hơn ~90% (ít hơn hybrid softmax/linear 25–53%), decode 64K
+nhanh 1,8× GLA hybrid và 3,8× FlashAttention-4. Module
+`tile_delta/ark_routing.py` tách cơ chế trên luồng liên kết tổng hợp
+có ground truth: 5% token là "needle" khóa duy nhất giá trị dấu ngẫu
+nhiên được hỏi cuối luồng (cần kernel exponential để nhớ chính xác),
+95% là filler cụm quanh 24 prototype giá trị dùng chung (state tuyến
+tính `S = Σ k·v` nắm được). Mọi router giữ đúng 10% token trong KV,
+phần còn lại gấp vào state; query trộn readout softmax với readout
+tuyến tính. So full/linear/oracle/learned (điểm = is_needle + nhiễu
+Gaussian)/novelty (không giám sát, khoảng cách tới tâm cụm leader
+trên tiền tố luồng)/random/recency/anti trên cùng luồng (4 seed ×
+1.600 token, dim 32).
+
+**1. Toàn bộ lợi ích nằm ở routing, không nằm ở việc thu nhỏ cache.**
+Cùng ngân sách KV 10%, cùng bộ nhớ 11,0% của full: oracle needle
+recall 0,984, novelty 0,946, learned (σ=0,5) 0,826 — còn random 0,557,
+recency 0,551, anti 0,512, tức ngang linear thuần 0,501 (đoán mò) dù
+vẫn tốn gấp 11 lần bộ nhớ của linear (1,0%). Thu nhỏ cache mà không
+biết giữ token nào thì gần như không mua được recall; router đúng mới
+là thứ mua. Ngược lại filler aggregate: random/recency/anti đạt 1,000
+còn oracle 0,979 — giữ filler trong KV giúp câu hỏi aggregate, giữ
+needle giúp câu hỏi chính xác, hai loại query kéo ngân sách ngược
+nhau.
+
+**2. Router không giám sát novelty gần chạm oracle — khi filler thật
+sự cụm.** Novelty giữ 92,4% needle mà không cần nhãn, recall 0,946 so
+oracle 0,984. Nhưng độ nhạy với độ cụm của filler rất cao: nhiễu
+prototype 0,12 → 0,18 (cos filler–prototype ~0,83 → ~0,71) làm
+needle-retained sụp 0,945 → 0,560. Tín hiệu "token lạ" chỉ tồn tại khi
+phần còn lại của luồng đủ giống nhau; trên văn bản thật, độ cụm đó là
+thứ router học được phải tự tìm, không phải mặc định.
+
+**3. AUC router cao vẫn thua ngân sách đuôi.** Learned router σ=0,5 có
+AUC 0,921 nghe rất tốt nhưng chỉ giữ 68,2% needle trong ngân sách 10%
+(recall 0,826); σ=0,25 (AUC 0,998) mới giữ 99,6%. Nguyên nhân: ngân
+sách là top-10% của phân phối điểm, nên thứ quyết định là đuôi phải
+của điểm filler (95% luồng) chứ không phải độ tách trung bình mà AUC
+đo. Báo cáo chất lượng router bằng AUC sẽ lạc quan hơn thực tế vận
+hành ở ngân sách chặt; metric đúng là recall@budget.
+
+**4. Trộn hai bộ nhớ là núm ẩn, gate theo cos sửa được.** Trộn cố định
+γ·softmax + (1−γ)·linear: γ=0,5 oracle recall chỉ 0,801 (state nhiễu
+kéo đáp án đúng xuống), γ=0,7 là 0,979, γ≥0,9 mới 1,000 — nhưng
+γ=1,0 (bỏ state) làm random-router filler vẫn 1,000 còn learned
+needle 0,836. Gate theo cos tốt nhất của token giữ lại (≥0,6 tin
+softmax, ngược lại tin state) cho oracle 1,000/learned 0,839/filler
+0,972–1,000 cùng lúc, không cần chỉnh γ. Query "biết mình có tìm thấy
+token khớp hay không" quan trọng ngang router ghi.
+
+**5. State tuyến tính chết vì giao thoa, và chết theo sqrt(N/dim).**
+Linear thuần needle 0,501–0,535 ở mọi N=400–6.400 (giao thoa
+sqrt(0,9N/32) = 3,4 → 13,4 lần tín hiệu một token), trong khi oracle
+giữ 0,941 → 0,978 và bộ nhớ tiến về đúng sàn ngân sách 14,1% → 10,3%.
+Tăng dim state 8 → 128 không cứu needle linear (0,465–0,561, vẫn đoán
+mò) nhưng cứu filler aggregate 0,688 → 0,979: state chứa được số
+aggregate phân biệt cỡ dim (24 prototype cần dim ≳ 64), còn recall
+chính xác từng token thì không có dim thực tế nào chứa nổi N token.
+Đây đúng là đường biên kernel exponential/tuyến tính mà paper khai
+thác.
+
+**6. Bão hòa khi mật độ needle vượt ngân sách.** Ngân sách KV 10%:
+needle 1–10% oracle recall 0,974–1,000; needle 20% trần giữ lại 50%
+recall rơi 0,759; needle 40% trần 25% recall 0,634, learned gần bằng
+oracle (0,628) vì cả hai cùng chạm trần ngân sách — router giỏi hết
+giá trị khi ngân sách là nút thắt. Ark chỉ thắng khi tỉ lệ token thật
+sự cần softmax nhỏ hơn ngân sách giữ lại; đó là giả định phân phối
+của dữ liệu, không phải tính chất kiến trúc.
+
+**7. Định tuyến theo layer là nơi tiền nằm.** Nếu mỗi token cần
+softmax ở một layer với xác suất 10% độc lập giữa các layer, định
+tuyến theo token (một quyết định cho mọi layer) phải giữ hợp của 32
+layer = 96,6% token — gần như full cache — trong khi định tuyến theo
+layer/KV group giữ đúng 10% mỗi layer (chênh 9,66×). Ngay cả khi nhu
+cầu chia sẻ 90% giữa các layer, hợp vẫn 18,7% (1,87×). Chi tiết "mỗi
+token, mỗi layer, mỗi KV group" trong abstract không phải trang trí:
+nó là phần lớn của con số tiết kiệm, và nó đòi nhu cầu softmax của
+cùng một token khác nhau giữa các layer.
+
+**8. Đảo ngược số công bố.** Ít hơn 90% bộ nhớ ở 64K/dim128 hàm ý giữ
+lại ~9,9% token trong KV (state cố định chỉ đóng 0,1 điểm phần trăm ở
+độ dài đó; ở N=1.600 nó đóng 1,0 điểm). Ít hơn hybrid 25–53% hàm ý
+hybrid tự nó đã ở 13,3–21,3% bộ nhớ full. Decode nhanh 3,8×
+FlashAttention-4 nếu chi phí tỉ lệ byte đọc hàm ý đọc tương đương
+26,1% token mỗi bước — cao hơn nhiều so với 9,9% giữ lại, tức hoặc
+decode còn chi phí cố định lớn (đọc state, kernel overhead, MLP),
+hoặc tỉ lệ giữ lại khi decode dài hơn tỉ lệ bộ nhớ trung bình báo
+cáo. Nhanh 1,8× GLA hybrid hàm ý hybrid đọc 47,4% byte của full
+softmax. Ba con số nhất quán với nhau đúng trong chế độ: ~10% token
+cần softmax, nhu cầu khác nhau theo layer, và decode bị chi phối một
+phần bởi chi phí ngoài KV.
+
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -1207,12 +1308,17 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   twin cos kiểm soát, survival hinge theo cos, xóa token/page, dung
   lượng xóa nhầm giải tích, đảo ngược số công bố.
 - `benchmarks/bench_delta_softmax.py` — 8 bảng xóa chọn lọc theo khóa.
-- `tests/` — 273 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/ark_routing.py` — luồng needle/filler liên kết, router
+  oracle/learned/novelty/random/recency/anti cùng ngân sách KV, trộn
+  softmax/state cố định + gate cos, mô hình bộ nhớ/decode theo layer,
+  đảo ngược số công bố.
+- `benchmarks/bench_ark_routing.py` — 8 bảng định tuyến kernel Ark.
+- `tests/` — 296 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
   + 16 cluster-attention + 17 staged-search + 18 kv-precision
   + 17 append-distortion + 16 seal-kv + 23 pano-patches
   + 16 shortlist-correction + 21 null-expert + 18 tool-kv
-  + 19 delta-softmax).
+  + 19 delta-softmax + 23 ark-routing).
 
 ## Nguồn
 
@@ -1297,3 +1403,9 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   15/12). Số liệu LongBench v2 54,87% vs 53,28%, thu state 12,0× ở
   0,0 B/tok là của tác giả công bố; repo này chỉ mô phỏng cơ chế
   survival/xóa page trên luồng fact tổng hợp, không chạy LLM nào.
+- Not Every Token Deserves Softmax (Attention Routing Kernels, Ark),
+  arXiv:2612.06276 (nộp 03/12/2026). Số liệu bộ nhớ ít hơn ~90% /
+  25–53% so hybrid, decode 64K nhanh 1,8× GLA hybrid / 3,8×
+  FlashAttention-4 là của tác giả công bố; repo này chỉ mô phỏng cơ
+  chế định tuyến hai bộ nhớ trên luồng needle/filler tổng hợp, không
+  chạy LLM hay kernel nào.
