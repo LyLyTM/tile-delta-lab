@@ -22,10 +22,11 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 34 test
+python3 -m unittest discover -s tests      # 48 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
+python3 benchmarks/bench_simplex_flow.py   # ~80 giây, bảng khôi phục posterior simplex
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -179,6 +180,71 @@ multi-head cả tia 0,278 (corr 0: 0,807). Multi-head gỡ nút thắt *biểu
 diễn theo độ sâu*, không gỡ nút thắt *phân biệt lớp*.
 
 
+## v0.4.0 — Một flow, hai việc: khôi phục posterior từ simplex (One Flow-style)
+
+One Flow, Two Tasks (arXiv:2612.28154, 17/12/2026) ghép mạng vận tốc
+không nhận nhãn với nguồn Gaussian theo lớp có tâm tạo simplex đều.
+Trừ dự đoán endpoint tối ưu khỏi ảnh cho trung bình hậu nghiệm của tâm
+lớp `m = Σ p_k c_k`; với tâm simplex đã trừ trung tâm `c_k = s(e_k − 1/K)`
+thì `m = s(p − 1/K)` và posterior khôi phục dạng đóng `p = m/s + 1/K` —
+một lần đánh giá vận tốc, không ODE ngược, không head phân loại. Tác giả
+báo MNIST 99,08%/FID 5,24, CIFAR-10 83,20%/FID 28,98. Repo này tách
+riêng **ánh xạ khôi phục** để đo nó gãy ở đâu khi dự đoán endpoint không
+hoàn hảo (s=1, posterior peaked top=0,5, nhãn rút từ chính posterior,
+4.000 mẫu/ô):
+
+**1. Argmax bền, posterior thì không.** Nhiễu endpoint σ=0,05: argmax
+vẫn 1,000 nhưng L1 posterior đã 0,304 (K=10) và 0,903 (K=100) — nhiễu
+trải trên K−1 tọa độ nhỏ cộng dồn. σ=0,2: argmax 0,719 (K=10) so 0,490
+(K=100); σ=0,4: 0,364 so 0,119. Nhiều lớp không đổi độ khó argmax ở
+nhiễu nhỏ nhưng giết posterior và argmax ở nhiễu vừa, vì lớp thắng phải
+thắng max của K−1 nhiễu.
+
+**2. Decoder: chiếu simplex thắng L1, thua NLL vì số 0.** σ=0,1: linear
+L1 0,800/khối âm 0,196; clip 0,529; chiếu 0,512 nhưng NLL 3,915 (chiếu
+đặt nhiều tọa độ đúng 0, nhãn thật rơi vào đó là phạt vô hạn). Trộn
+ε=0,05 với đều: L1 0,491 **và** NLL 1,994 — thắng cả hai trục. Làm sắc
+T=0,5 hại cả hai (0,649/4,192). Lượng tử hoá endpoint bước 0,25 vẫn
+argmax 1,000, L1 0,367 — độ chính xác số học không phải nút thắt.
+
+**3. Co endpoint (endpoint loss học thiếu) chỉ hại hiệu chuẩn.** `m̂=αm`
+với mọi α>0 giữ nguyên argmax (định lý: thứ tự tọa độ không đổi), nhưng
+α=0,5 kéo maxp 0,800→0,450, L1 0,700, NLL 0,864→1,170; α=1,5 chiếu thành
+one-hot, NLL 4,084. Ngược lại kéo lệch về một lớp ưu ái (bias dọc tâm
+lớp 0, posterior top=0,4): pull 0,2 argmax còn 0,826, pull 0,4 còn
+0,101 — mất cân bằng endpoint loss giữa các lớp mới là thứ giết accuracy,
+không phải co đều.
+
+**4. Không gian môi trường pha loãng nhiễu đẳng hướng, không pha loãng
+nhiễu thẳng hàng lớp.** Tổng norm lỗi cố định 0,6, K=10: nhiễu đẳng
+hướng trong D=10/128/3072 cho argmax 0,756/1,000/1,000 (chỉ thành phần
+trong không gian con K−1 chiều sống sót qua khôi phục); cùng norm đó
+dồn vào không gian con lớp thì argmax kẹt 0,756 ở mọi D. Ảnh độ phân
+giải cao chỉ bảo vệ nếu lỗi vận tốc thật sự đẳng hướng — lỗi có cấu
+trúc theo lớp thì không.
+
+**5. Simplex là hình học tối ưu, tâm ngẫu nhiên trả giá điều kiện hoá.**
+cond(Gram) simplex = 1,00; tâm Gaussian ngẫu nhiên cùng norm ở
+dim=10/20/50/200: cond 2.439/16,6/3,9/2,1, argmax ở σ=0,1 là
+0,581/0,900/0,963/0,976 so simplex 0,987. Tâm thật trôi δ=0,03/tọa độ mà
+khôi phục vẫn giả định simplex: argmax 1,000, L1 0,117 — trôi nhỏ vô
+hại, hình học xấu từ đầu mới hại.
+
+**6. Hình dạng posterior quyết định giá của nhiễu.** σ=0,15: peaked
+top=0,9 argmax 1,000, top=0,5 còn 0,884, top=0,3 còn 0,451; Dirichlet
+α=5 (maxp thật 0,178) argmax chỉ 0,208 nhưng maxp khôi phục 0,309 —
+nhiễu **tạo** tự tin giả trên posterior phẳng. Độ chính xác phân loại
+của cơ chế này bị chặn bởi khoảng cách top-1/top-2 của posterior thật,
+không phải bởi ánh xạ khôi phục.
+
+**7. Lớp lạ ngoài simplex: posterior mù, phần dư thấy.** Tâm lớp mới
+đẩy khỏi bao affine một đoạn shift dọc hướng (1,…,1): posterior khôi
+phục maxp 0,956 — tự tin hơn cả mẫu trong lớp (0,785) — ở mọi shift,
+vì khôi phục tuyến tính bỏ qua thành phần trực giao. Norm phần dư tới
+bao affine phát hiện ở 1% FPR: shift 0,02→0,068, 0,05→0,684, 0,10→1,000.
+Muốn open-set phải đo phần dư, không nhìn posterior.
+
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -200,7 +266,12 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
 - `tile_delta/ray_lift.py` — tia tổng hợp hai lớp vật, decoder
   rank-one/bias/hàng xóm/depth-aware/multi-head, mô hình chi phí lifting.
 - `benchmarks/bench_ray_lift.py` — 7 bảng rank-one vs multi-head ở trên.
-- `tests/` — 34 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift).
+- `tile_delta/simplex_flow.py` — tâm simplex/ngẫu nhiên/trôi, khôi phục
+  posterior dạng đóng + least squares KKT, decoder chiếu/clip/làm sắc,
+  phần dư open-set, metric khôi phục.
+- `benchmarks/bench_simplex_flow.py` — 7 bảng khôi phục posterior.
+- `tests/` — 48 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+  + 14 simplex-flow).
 
 ## Nguồn
 
@@ -216,3 +287,7 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   của tác giả công bố; repo này chỉ mô phỏng giới hạn rank-one và định
   tuyến multi-head trên tia tổng hợp, head ở đây là prototype lớp cộng
   nhiễu (hào phóng hơn head học thật) nên số liệu là trần cơ chế.
+- One Flow, Two Tasks: Direct Classification from Class-Structured Flow
+  Matching, arXiv:2612.28154 (nộp 17/12/2026). Số liệu MNIST/CIFAR-10 là
+  của tác giả công bố; repo này chỉ mô phỏng ánh xạ khôi phục posterior
+  trên posterior tổng hợp, không huấn luyện flow nào.

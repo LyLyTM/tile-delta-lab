@@ -25,6 +25,27 @@ from .ray_lift import (
     make_prototypes,
     run_decoder,
 )
+from .simplex_flow import (
+    RecoveryMetrics,
+    clip_renorm,
+    corrupt_mean,
+    decode,
+    dirichlet_posterior,
+    evaluate_recovery,
+    gram,
+    gram_condition,
+    peaked_posterior,
+    perturbed_centers,
+    posterior_mean,
+    project_simplex,
+    random_centers,
+    recover_least_squares,
+    recover_linear,
+    residual_norm,
+    sharpen,
+    simplex_centers,
+    solve_linear,
+)
 from .trace_events import (
     DecodeConfig,
     Event,
@@ -39,7 +60,7 @@ from .trace_events import (
     link_anchors,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "DetectorConfig",
