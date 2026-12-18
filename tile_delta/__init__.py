@@ -11,8 +11,21 @@ from .detector import (
     tile_grid,
 )
 from .scene import Frame, MovingObject, SceneConfig, default_objects, render_scene
+from .trace_events import (
+    DecodeConfig,
+    Event,
+    EventMetrics,
+    StreamConfig,
+    Track,
+    decode_anchor_only,
+    decode_rescue,
+    decode_threshold,
+    evaluate_events,
+    generate_stream,
+    link_anchors,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "DetectorConfig",
@@ -27,4 +40,15 @@ __all__ = [
     "evaluate",
     "render_scene",
     "tile_grid",
+    "DecodeConfig",
+    "Event",
+    "EventMetrics",
+    "StreamConfig",
+    "Track",
+    "decode_anchor_only",
+    "decode_rescue",
+    "decode_threshold",
+    "evaluate_events",
+    "generate_stream",
+    "link_anchors",
 ]

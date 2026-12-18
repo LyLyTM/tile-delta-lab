@@ -22,8 +22,9 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 12 test
-python3 benchmarks/bench_tile_delta.py     # ~2 phút, in mọi bảng dưới đây
+python3 -m unittest discover -s tests      # 22 test
+python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
+python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -73,6 +74,54 @@ lựa chọn đúng tuyệt đối — tùy hệ thống coi "vật đứng yên
 lên 15% thì cố định hàm ý ≈19%. Detector rẻ không tự cho speedup lớn —
 phần không co lại được (detector, scheduling, LM decode) mới là trần.
 
+## v0.2.0 — Cứu sự kiện yếu bằng quỹ đạo (TraCE-style)
+
+TraCE (arXiv:2612.28083, 17/12/2026) phát hiện vật tí hon bằng event
+camera: tách **anchor** (sự kiện hai đầu tin cậy, định nghĩa quỹ đạo)
+khỏi **candidate** (sự kiện yếu, chỉ được nhận nếu khớp hình học quỹ đạo
+anchor — và không bao giờ được định hình quỹ đạo đã nhận mình). Tác giả
+báo IoU 89,61% trên EV-UAV, hơn đối thủ tốt nhất 10,59 điểm. Module
+`tile_delta/trace_events.py` mô phỏng tầng gán sự kiện đó: 3 vật tí hon
+phát sự kiện chập chờn (65% yếu), nền phát 8 sự kiện yếu/bước + 2% giả
+tin cậy; mọi ô trung bình 20 seed.
+
+**1. Ngưỡng điểm thuần không có điểm vận hành tốt.** τ=0,25: recall 0,923
+nhưng precision 0,304 (325 sự kiện giả/stream); τ=0,55 tốt nhất theo F1
+cũng chỉ 0,600; τ=0,75 (chỉ anchor) recall 0,367. Rescue anchor/candidate:
+**P 0,985 / R 0,859 / F1 0,915, chỉ 2,1 sự kiện giả** — hình học quỹ đạo
+làm việc mà điểm số không làm được, vì sự kiện yếu của vật và của nền
+chồng lấn hoàn toàn theo điểm.
+
+**2. Nền dày giết ngưỡng, chỉ làm rescue mòn chậm.** Nền 40 sự kiện/bước:
+ngưỡng τ=0,4 precision 0,111 (820 giả), rescue vẫn F1 0,810 (16 giả).
+Nhưng rescue không miễn nhiễm: sự kiện nền rơi đúng vào ống bán kính
+2,5px quanh quỹ đạo thì được nhận — precision 0,996 → 0,876 khi nền
+2 → 40/bước.
+
+**3. Rescue chết khi thiếu anchor.** Tỉ lệ sự kiện mạnh của vật 0,35 →
+0,2 → 0,1: recall rescue 0,859 → 0,563 → **0,195** (precision vẫn 0,93+).
+Không đủ anchor qua bộ lọc mảnh (≥4 anchor, span ≥10) thì không có quỹ
+đạo để cứu ai — đây là chế độ gãy chính, và nó im lặng: hệ thống báo
+precision đẹp trong khi bỏ sót 80% vật. Ngược lại lọc mảnh là thứ giết
+anchor giả: min_anchors 1 → 4 cắt sự kiện giả 12,1 → 2,1, nhưng đẩy lên
+8 thì recall rơi 0,796 vì quỹ đạo thật ngắn bị loại oan.
+
+**4. Quỹ đạo cong và sàn candidate là hai trần cứng.** Vật quay
+0,02 rad/bước: recall 0,859 → 0,582 với fit tuyến tính toàn cục; fit cửa
+sổ 8 anchor cứu một phần (0,601) nhưng trên vật thẳng lại hại (0,782 so
+0,859 — phương sai fit ngắn). Và hình học không cứu được sự kiện không
+được đề xuất: candidate_tau 0,15 → 0,25 → 0,4 cho recall
+0,930 → 0,859 → 0,648 — đầu đề xuất candidate phải rộng, để hình học lọc.
+
+**5. Ablation trung thực: cho candidate định hình quỹ đạo (feedback)
+thắng nhẹ ở mô phỏng này.** Kể cả khi có tia decoy yếu tách dần khỏi vật
+(bend 0,03–0,1 rad/bước), feedback vẫn hơn rescue thuần ~0,02 F1 vì fit
+toàn cục pha loãng decoy và candidate thật giảm phương sai quỹ đạo. Tách
+anchor/candidate của TraCE ở đây là bảo hiểm chưa phải trả phí đáng kể
+(~0,01–0,03 recall) — giá trị của nó nằm ở chế độ candidate giả áp đảo
+anchor cục bộ, mà mô phỏng này chưa chạm tới.
+
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -88,10 +137,17 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
 - `tile_delta/detector.py` — detector tile-diff 3 chiến lược, halo, metric
   recall/chi phí + mô hình speedup theo chi phí cố định.
 - `benchmarks/bench_tile_delta.py` — 5 bảng đo ở trên, tái lập từ seed.
-- `tests/test_tile_delta.py` — 12 test hành vi.
+- `tile_delta/trace_events.py` — luồng sự kiện tổng hợp + decoder
+  ngưỡng/anchor/rescue/feedback, lọc mảnh, metric P/R/F1 theo sự kiện.
+- `benchmarks/bench_trace_events.py` — 7 bảng anchor/candidate ở trên.
+- `tests/` — 22 test hành vi (12 tile-diff + 10 trace-events).
 
 ## Nguồn
 
 - StreamDelta: Computing Only What Changes in Streaming Video LLMs,
   arXiv:2612.28013 (nộp 17/12/2026). Số liệu ×3,2 / 64 stream / 6% là của
   tác giả công bố, repo này không tái lập hệ thống của họ.
+- TraCE: Connecting the Points — Trajectory-Constrained Inference for
+  Event-Based Tiny Object Detection, arXiv:2612.28083 (nộp 17/12/2026).
+  Số liệu IoU 89,61% / +10,59 điểm trên EV-UAV là của tác giả công bố;
+  repo này chỉ mô phỏng cơ chế gán anchor/candidate trên luồng tổng hợp.
