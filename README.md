@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 199 test
+python3 -m unittest discover -s tests      # 215 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -36,6 +36,7 @@ python3 benchmarks/bench_kv_precision.py   # ~10 giây, bảng nén KV hỗn h�
 python3 benchmarks/bench_append_distortion.py # ~50 giây, bảng méo quan sát khi append
 python3 benchmarks/bench_seal_kv.py          # ~15 giây, bảng sealed-block/offset/trellis
 python3 benchmarks/bench_pano_patches.py     # ~30 giây, bảng hình học patch cầu
+python3 benchmarks/bench_shortlist_correction.py # ~10 giây, bảng sửa serial shortlist
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -832,6 +833,67 @@ cực (86,7% ở băng 75–90°) hoặc một định nghĩa overlap khác (the
 theo cặp kề). Đọc số overlap phải hỏi: thừa trên vùng nào, trọng số
 theo diện tích hay theo patch.
 
+## v0.14.0 — Sửa serial chỉ trên shortlist: đuôi tiền tính giữ nguyên phân phối (DSpruce-style)
+
+DSpruce (arXiv:2612.25909, 16/12/2026) gắn một recurrent head nhỏ vào
+parallel block drafter, chỉ cập nhật điểm top-M ứng viên theo token trước,
+phần còn lại giữ nguyên nên max + tổng chuẩn hóa của đuôi tiền tính một
+lần song song — phân phối toàn vocabulary được giữ ở chi phí mỗi bước
+không phụ thuộc cỡ vocab. Tác giả báo mean acceptance length >12 token
+tại N=256, tăng tốc tới 11,4× Transformers. Module
+`tile_delta/shortlist_correction.py` tách cơ chế đó trên logits tổng hợp
+(hồ sơ hạng Zipf + nhiễu; `spread` là núm độ sắc — phân phối draft thật
+thường sắc hơn nhiều mức spread=1 ở đây, nên đọc xu hướng theo spread
+chứ không đọc một con số tuyệt đối).
+
+**1. Đúng tuyệt đối, không phải xấp xỉ.** Shortlist sửa + đuôi tiền tính
+khớp softmax toàn vocab tới max|Δp| = 5,6e-17 ở V=1.000–128.000, M=8–32.
+Đây là đẳng thức đại số: mẫu số tách thành phần sửa được + phần hằng số.
+Cái giá không nằm ở độ chính xác của phân phối — nó nằm ở hai chỗ khác
+(mục 3 và 5).
+
+**2. Phương án bị paper loại bỏ tệ đúng bằng khối lượng đuôi.** Renormalize
+trong shortlist (vứt đuôi) có TV đúng bằng tail mass và KL = ∞ (giết token
+đuôi mà phân phối thật vẫn giữ). Ở spread=1,0/M=32: TV 0,624, xác suất
+token đầu bị thổi phồng ×2,67; spread=1,3/M=128: TV 0,163, thổi ×1,20;
+spread=0,8/M=8: TV 0,906, thổi ×10,7. Tail mass dạng đóng theo Zipf
+(V=128.000, M=64): spread 0,5/1,0/1,3/1,8 → 0,980/0,616/0,224/0,024 —
+shortlist chỉ "đủ" khi phân phối đủ sắc; đuôi là thứ quyết định M cần
+lớn bao nhiêu, không phải vocab.
+
+**3. Giới hạn thật: token ngoài shortlist không bao giờ được thăng hạng.**
+Boost +6 cho token hạng 20 (M=8): oracle toàn vocab cho p=0,638 và argmax,
+DSpruce giữ p=0,0043 — kênh sửa không chạm tới nó. Hạng 60/M=32: oracle
+0,377 vs 0,0015; hạng 200/M=128: 0,155 vs 0,0005. Trong shortlist thì khớp
+oracle tới 1e-12. Nghĩa là chất lượng shortlist ban đầu (từ parallel
+drafter) là trần cứng: correction chỉ sắp xếp lại ứng viên đã có mặt,
+không cứu được ứng viên bị bỏ sót — đúng chỗ parallel drafter yếu nhất
+khi token trước đổi hướng bất ngờ.
+
+**4. Acceptance: DSpruce gần oracle, renormalize sụp.** Kịch bản xung đột
+(token hạng 30 là tiếp nối thật, favourite song song bị nén, strength=2):
+acceptance parallel 0,877 / renormalize-in-shortlist 0,108–0,442
+(M=4→64) / DSpruce 0,976 (M=4,16) và 1,000 (M=64, khi token xung đột lọt
+shortlist) / oracle 1,000. Strength=3: parallel 0,857, DSpruce M=16 0,931,
+M=64 1,000. Bước nhảy M=16→64 ở đây không phải "M lớn hơn tốt hơn" nói
+chung — nó là việc token xung đột cụ thể có nằm trong shortlist hay không.
+
+**5. Lấy mẫu chính xác vẫn phải trả giá ở đuôi.** Quyết định
+shortlist-vs-tail là O(M) nhờ tổng đuôi tiền tính, nhưng *gọi tên* token
+đuôi cụ thể cần quét/bảng alias/fallback — tỉ lệ rơi vào đuôi đúng bằng
+tail mass: spread=1,0/M=64 là 0,562 (562 fallback/1.000 mẫu),
+spread=1,3/M=64 còn 0,209. Greedy/argmax không trả giá này (max đuôi đã
+tiền tính); sampling nhiệt độ cao thì có.
+
+**6. Kế toán phép toán + đảo ngược số công bố.** Block 16, V=128.000,
+M=32: full-vocab 2.048.000 ops/vị trí (1 branch) vs DSpruce 128.512
+(15,9×; tiền tính đuôi O(V) một lần chi phối), 4 branch 63,0×, 16 branch
+240,6× — chia sẻ tiền tính qua branch là nơi hệ số nhân thật nằm.
+Mean acceptance >12 tại N=256 hàm ý acceptance mỗi token α ≥ 0,923
+(α=0,90 → E=9,0; α=0,95 → E=19,0). Speedup 11,4× ở tỉ lệ việc draft còn
+1%/5% hàm ý chi phí cố định 7,9%/4,0%; ở tỉ lệ 10% thì hàm ý âm — tức
+việc còn lại sau DSpruce phải dưới ~8,8% tổng thì 11,4× mới khả thi.
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -898,10 +960,17 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   đếm coverage theo băng vĩ độ, diện tích khối đặc/méo dạng đóng,
   mã vị trí 2D so 3D, đảo ngược số overlap công bố.
 - `benchmarks/bench_pano_patches.py` — 8 bảng hình học patch cầu ở trên.
-- `tests/` — 199 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/shortlist_correction.py` — logits Zipf tổng hợp, sửa
+  shortlist + đuôi tiền tính so softmax toàn vocab/renormalize, thăng hạng
+  bị bỏ sót, acceptance speculative, fallback lấy mẫu đuôi, kế toán ops,
+  đảo ngược acceptance/speedup.
+- `benchmarks/bench_shortlist_correction.py` — 8 bảng sửa serial shortlist
+  ở trên.
+- `tests/` — 215 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
   + 16 cluster-attention + 17 staged-search + 18 kv-precision
-  + 17 append-distortion + 16 seal-kv + 23 pano-patches).
+  + 17 append-distortion + 16 seal-kv + 23 pano-patches
+  + 16 shortlist-correction).
 
 ## Nguồn
 
@@ -966,3 +1035,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   17/12/2026). Số liệu overlap 81,5% → 1,3% / patch −36,1% là của tác
   giả công bố; repo này chỉ mô phỏng hình học patch/mã vị trí trên mặt
   cầu tổng hợp, không chạy ViT hay ảnh panorama nào.
+- DSpruce: Shortlist-Restricted Serial Correction for Parallel Block
+  Speculative Decoding, arXiv:2612.25909 (nộp 16/12/2026). Số liệu
+  acceptance >12 tại N=256 / tăng tốc 11,4× là của tác giả công bố; repo
+  này chỉ mô phỏng cơ chế shortlist/đuôi trên logits tổng hợp, không chạy
+  drafter hay LLM nào.

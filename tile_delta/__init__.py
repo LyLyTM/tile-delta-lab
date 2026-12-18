@@ -237,7 +237,30 @@ from .pano_patches import (
     tangent_legacy_patches,
 )
 
-__version__ = "0.13.0"
+from .shortlist_correction import (
+    TailStats,
+    acceptance_prob,
+    argmax,
+    dspruce_probs,
+    expected_accepted,
+    full_correction_probs,
+    implied_alpha,
+    implied_fixed_fraction as implied_fixed_fraction_speedup,
+    kl_divergence,
+    make_logits,
+    promotion_outcome,
+    shortlist_renorm_probs,
+    softmax,
+    step_ops,
+    tail_hit_probability,
+    tail_mass,
+    tail_stats,
+    top_m,
+    total_variation,
+    zipf_tail_mass,
+)
+
+__version__ = "0.14.0"
 
 __all__ = [
     "DetectorConfig",
