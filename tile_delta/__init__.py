@@ -295,7 +295,26 @@ from .null_expert import (
     schedule_padded,
 )
 
-__version__ = "0.16.0"
+from .delta_softmax import (
+    Entry,
+    Metrics as DeltaSoftmaxMetrics,
+    Stream,
+    StreamConfig,
+    capacity_writes,
+    entry_survivals,
+    evaluate as evaluate_delta_softmax,
+    false_erasure_rate,
+    generate_stream,
+    hinge,
+    implied_live_frac,
+    implied_overwritten_frac,
+    marginal_bytes_per_token,
+    overwrites_to_kill,
+    run_many as run_delta_softmax_many,
+    survival_after,
+)
+
+__version__ = "0.17.0"
 
 __all__ = [
     "DetectorConfig",

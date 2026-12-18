@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 254 test
+python3 -m unittest discover -s tests      # 273 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -39,6 +39,7 @@ python3 benchmarks/bench_pano_patches.py     # ~30 giây, bảng hình học pat
 python3 benchmarks/bench_shortlist_correction.py # ~10 giây, bảng sửa serial shortlist
 python3 benchmarks/bench_null_expert.py       # ~6 giây, bảng null expert MoE
 python3 benchmarks/bench_tool_kv.py           # ~14 giây, bảng forecast-overlap KV
+python3 benchmarks/bench_delta_softmax.py     # ~70 giây, bảng xóa chọn lọc theo khóa
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -1043,6 +1044,84 @@ CPU↔GPU là nút thắt, và arrival rate đủ cao để bộ nhớ tranh ch�
 đúng chế độ mô phỏng ở mục 1/5/6.
 
 
+## v0.17.0 — Xóa chọn lọc theo khóa cho full attention (Delta-Softmax-style)
+
+Delta-Softmax Attention (arXiv:2612.20844, nộp 13/12/2026, v2 15/12) làm
+full softmax attention xóa được: kernel cosine có ngưỡng chỉ decay một
+entry KV cũ khi khóa ghi sau giống nó (khóa trực giao decay đúng 0), xóa
+căn page + Survival-Time RoPE biến decay mềm thành loại page vật lý. Tác
+giả báo adapt Qwen3.5-9B đóng băng bằng 0,38% tham số thắng full memory
+trên LongBench v2 (54,87% vs 53,28% trong pool 2048 MB cố định), state
+262K token thu 12,0× ở 0,0 B/tok biên. Module `tile_delta/delta_softmax.py`
+tách cơ chế trên luồng fact tổng hợp có ground truth: 40 fact bền ghi một
+lần đầu luồng, 40 fact trạng thái ghi đè liên tục, 40 draft mở/đóng, 35%
+filler mới không bao giờ bị ghi đè hay được hỏi; nửa số entity nằm trong
+cặp "twin" cos 0,94. Survival của entry nhân `exp(-κ·max(0, cos-τ))` ở
+mỗi lần ghi sau; so append/age-decay/sliding-window/xóa theo token/xóa
+theo page/oracle trên cùng luồng (4 seed × 4.000 token/ô, τ=0,9, κ=20).
+
+**1. Xóa theo khóa tách được hai việc mà decay theo tuổi trộn lẫn.**
+Append giữ recall fact bền 1,000 nhưng latest-value chỉ 0,550 (stale mass
+0,436 — bản ghi cũ thắng bản mới gần nửa số lần). Age-decay cải thiện
+latest lên 0,725 nhưng stale vẫn 0,394 và trọng số fact bền về 0,000.
+Delta token-level: recall 1,000, latest 0,925, stale 0,068, sống 41,7%
+token. Oracle (chỉ giữ bản mới nhất của entity được hỏi) sống 2,0% —
+khoảng cách 41,7% vs 2,0% gần như toàn bộ là filler không ai hỏi tới.
+
+**2. Ngưỡng τ là núm bảo vệ twin, và nó có vách.** τ=0,5: recall fact bền
+sụp 0,706, trọng số còn 0,057 — ghi đè của twin cos 0,94 xóa lây fact bền
+kề nó. τ=0,85 vẫn 0,744. τ=0,90 nhảy lên 1,000 (trọng số 0,725); τ=0,95
+(cao hơn cos twin) trọng số 1,000 và latest đạt 1,000, nhưng stale tăng
+0,202 vì bản ghi cũ của chính entity cũng chết chậm hơn (cần 4,61 lần ghi
+đè thay 2,30); τ=0,99 cần 23 lần ghi đè, latest rơi 0,762, sống 74,4%.
+κ cũng có điểm ngọt: κ=6 latest 0,950/sống 50,9%, κ=12 latest 0,963,
+κ=40 latest rơi 0,744 vì xóa lây twin mạnh trở lại. Cặp (τ, κ) phải đặt
+theo phổ cos của khóa thật, không có mặc định an toàn phổ quát.
+
+**3. Theo độ dài luồng, decay tuổi chết còn xóa khóa thì không.** Recall
+fact bền ở N=1k/4k/16k/64k: delta 1,000 mọi mức (sống 56,5% → 35,0%,
+tiến về sàn filler 35%); age-decay 1,000/0,925/0,500/0,438 (0,5 là mức
+đoán mò — fact bền đã bị decay về 0, đáp án chỉ còn nhiễu twin/filler);
+sliding window 1.000 tương tự. Đây đúng tuyên bố trung tâm của paper,
+và nó đứng vững trong mô phỏng: decay gắn với *nội dung ghi đè*, không
+gắn với tuổi, nên fact không ai ghi đè thì không già đi.
+
+**4. Nhưng xóa căn page gần như vô dụng nếu token chết rải đều.** Token
+sống 41,7% nhưng page sống: page 4 token 86,1%, page 16 là 99,9%, page
+64/256 là 100% — mọi page đều chứa ít nhất một filler/fact bền/bản mới
+nhất, nên không page nào trống để loại vật lý. Gom token churn (state/
+draft) vào vùng riêng: page 16 còn 51,1%, page 64 còn 56,0%, vẫn trên
+mức token 41,7%. Page-aligned erasure chỉ trả tiền khi *placement* gom
+token cùng vòng đời vào cùng page — trong attention thật, thứ tự token
+là thứ tự văn bản, nên điều kiện này là giả định mạnh nhất của thiết kế,
+không phải chi tiết cài đặt.
+
+**5. Filler đặt sàn cứng.** Tỉ lệ filler 0/0,2/0,35/0,6/0,9: token sống
+6,4/26,3/41,7/65,6/95,0%. Nội dung mới không bị ghi đè thì xóa chọn lọc
+theo khóa không có lý do gì để xóa — đúng về mặt ngữ nghĩa, nhưng nghĩa
+là bộ nhớ vẫn tăng tuyến tính theo lượng nội dung mới. "Constant-memory"
+chỉ đúng trên luồng mà hầu hết token ghi đè/đóng token cũ (draft, trạng
+thái, suy luận nháp), không đúng trên văn bản mới liên tục.
+
+**6. Dung lượng chống xóa nhầm tăng theo chiều — dạng mũ thật.** Số lần
+ghi không liên quan để survival fact bền giảm một nửa (giải tích,
+κ=20): dim 8/τ0,9 chỉ 254; dim 16: 7.184; dim 32: 7,26 triệu; dim 64:
+~7×10¹². Nhưng τ thấp phá hết: dim 32/τ0,5 chỉ 283 lần ghi. Twin cos
+0,8/0,9 vô hại tuyệt đối (trọng số 1,000 — dưới ngưỡng), cos 0,98/0,995
+recall rơi 0,744: nguy cơ không nằm ở khóa ngẫu nhiên mà ở khóa *gần
+trùng có chủ đích* (entity giống nhau, diễn đạt lại).
+
+**7. Đảo ngược số công bố.** Thu 12,0× ở 262K nghĩa là 8,3% token còn
+sống (21.845 token). Nếu filler (nội dung mới không ghi đè) chiếm 35%
+như mô phỏng mặc định thì bất khả thi — riêng filler đã vượt ngân sách
+sống; filler 5% đòi xóa 96,5% phần còn lại; filler 0% đòi xóa 91,7%.
+Pool 2048 MB/262.144 token = 8.192 B/tok full, /12 còn 683 B/tok cư trú;
+"0,0 B/tok biên" đòi số token sống bão hòa, tức gần như mọi token mới
+phải ghi đè/đóng một token cũ. Con số của tác giả khả thi đúng trong chế
+độ suy luận dài đầy draft/trạng thái bị ghi đè — và không chuyển nguyên
+vẹn sang ngữ cảnh văn bản mới.
+
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -1124,11 +1203,16 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   retain/offload/forecast-overlap/cập nhật dự báo/oracle, trần bộ nhớ +
   eviction, bulk prefetch + layerwise overlap, đảo ngược số công bố.
 - `benchmarks/bench_tool_kv.py` — 8 bảng forecast-overlap KV ở trên.
-- `tests/` — 254 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/delta_softmax.py` — luồng fact bền/ghi đè/draft/filler +
+  twin cos kiểm soát, survival hinge theo cos, xóa token/page, dung
+  lượng xóa nhầm giải tích, đảo ngược số công bố.
+- `benchmarks/bench_delta_softmax.py` — 8 bảng xóa chọn lọc theo khóa.
+- `tests/` — 273 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
   + 16 cluster-attention + 17 staged-search + 18 kv-precision
   + 17 append-distortion + 16 seal-kv + 23 pano-patches
-  + 16 shortlist-correction + 21 null-expert + 18 tool-kv).
+  + 16 shortlist-correction + 21 null-expert + 18 tool-kv
+  + 19 delta-softmax).
 
 ## Nguồn
 
@@ -1208,3 +1292,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   Số liệu giảm mean model-serving time 34,1–47,9% so Continuum là của
   tác giả công bố; repo này chỉ mô phỏng cơ chế dự báo/chồng lấp/
   eviction trên luồng job tổng hợp, không chạy vLLM/LMCache hay LLM nào.
+- Delta-Softmax Attention: Unbounded Recall with Key-Selective Erasure
+  and Constant-Memory Scaling, arXiv:2612.20844 (nộp 13/12/2026, v2
+  15/12). Số liệu LongBench v2 54,87% vs 53,28%, thu state 12,0× ở
+  0,0 B/tok là của tác giả công bố; repo này chỉ mô phỏng cơ chế
+  survival/xóa page trên luồng fact tổng hợp, không chạy LLM nào.
