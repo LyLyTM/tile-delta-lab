@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 236 test
+python3 -m unittest discover -s tests      # 254 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -38,6 +38,7 @@ python3 benchmarks/bench_seal_kv.py          # ~15 giây, bảng sealed-block/of
 python3 benchmarks/bench_pano_patches.py     # ~30 giây, bảng hình học patch cầu
 python3 benchmarks/bench_shortlist_correction.py # ~10 giây, bảng sửa serial shortlist
 python3 benchmarks/bench_null_expert.py       # ~6 giây, bảng null expert MoE
+python3 benchmarks/bench_tool_kv.py           # ~14 giây, bảng forecast-overlap KV
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -966,6 +967,82 @@ so all-real chính xác nhưng 50,7% so baseline padded capacity-1,25 —
 baseline có padding làm % giảm vượt cả lý tưởng FLOPs, nên đọc % giảm
 phải hỏi baseline là gì.
 
+## v0.16.0 — Khôi phục KV chồng lấp dự báo cho agent gọi tool (ToolKV-style)
+
+ToolKV (arXiv:2612.27994, 17/12/2026) xử lý agent luân phiên inference
+và chờ tool dài/biến thiên: KV cache tái dùng được hoặc chiếm bộ nhớ GPU
+(chặn request khác) hoặc bị offload rồi phải khôi phục trước lượt sau.
+Chương trình tool-call đang tiến triển ước lượng khi nào cache cần dùng
+lại, token suffix mới quyết định phần khôi phục chồng lấp được với tính
+toán; khôi phục hai giai đoạn — bulk prefetch một phần khi tool chạy,
+layerwise khi prefill suffix. Tác giả báo mean model-serving time giảm
+34,1–47,9% so Continuum qua 4 arrival rate (vLLM + LMCache). Module
+`tile_delta/tool_kv.py` tách cơ chế bằng mô phỏng sự kiện rời rạc: job
+đến Poisson, 6 lượt, decode ~1,0 + prefill suffix ~0,35, KV 6→10 đơn vị,
+chờ tool lognormal trung vị 6, trần bộ nhớ 160, 16 slot tính toán, băng
+thông khôi phục 6 đơn vị/thời gian; mọi chính sách chạy trên cùng luồng
+job (5 seed × 240 job/ô). Retain bị evict khi áp lực bộ nhớ (evict cache
+chờ có giờ quay lại xa nhất) — không có eviction thì retain deadlock:
+mọi byte bị người chờ giữ, không slot nào khởi động được.
+
+**1. Forecast-overlap thắng offload 28–38%, và khoảng thắng nở theo tải.**
+Mean serving time theo arrival rate 0,4/0,7/1,0/1,4: offload
+2,581/2,611/3,449/8,859; forecast 1,825/1,869/2,196/5,489 (giảm
+29,3/28,4/36,3/38,0%); oracle dự báo hoàn hảo 1,546/1,552/1,741/5,130.
+Retain thắng ở tải thấp (1,536 ở rate 0,4, ngang oracle) rồi sụp khi bộ
+nhớ thành nút thắt (9,288 ở 1,4 — tệ hơn cả offload). Đây đúng hình dạng
+số công bố 34,1–47,9% qua 4 arrival rate, dù mô phỏng không tái lập hệ
+thống của tác giả.
+
+**2. Sai số dự báo là thuế chính, và cập nhật dự báo giữa chừng trả lại
+một phần.** σ dự báo 0 → 0,25 → 0,5 → 1,5: forecast 1,611 → 1,936 →
+2,020 → 2,122 (σ=0 trùng oracle); bộ nhớ prefetch sớm nằm idle
+0 → 10,9 → 15,1 → 19,5 đơn vị·thời gian/job. Cập nhật dự báo ở giữa
+chờ (tiến độ chương trình, sai số giảm nửa) kéo 2,020 → 1,902 ở σ=0,5
+và idle 15,1 → 6,5 — nhưng không về được oracle 1,611: phần dự báo sai
+về phía sớm đã giữ bộ nhớ, phần sai về phía muộn đã lỡ cửa sổ prefetch.
+
+**3. Suffix dài là cửa sổ chồng lấp miễn phí — nhưng cũng là tải.**
+Restore lộ (không chồng lấp được) của forecast theo suffix
+0,05/0,35/1,0/2,0: 0,962/0,669/0,282/0,052, trong khi offload serial lộ
+đủ 1,400 mọi mức. Nhưng suffix 2,0 chiếm slot tính toán lâu đến mức
+hàng đợi nổ (offload 18,601, forecast 6,800): token tool-result dài vừa
+giấu restore vừa ăn throughput — hai hiệu ứng ngược nhau cùng một núm.
+
+**4. Bulk fraction bão hòa quanh 0,7–0,9.** bulk 0 (chỉ layerwise)
+2,332; 0,3 → 2,185; 0,5 → 2,085; 0,7 → 2,020; 0,9 → 2,012; 1,0 →
+2,019. Đẩy bulk lên 1,0 không thêm gì ngoài occupancy 0,630 → 0,677 và
+eviction 0,94 → 1,21/job: phần đuôi để layerwise giấu sau prefill rẻ
+hơn giữ bộ nhớ sớm — đúng lý do thiết kế hai giai đoạn tồn tại.
+
+**5. Trần bộ nhớ quyết định chính sách nào đúng.** Cap
+80/120/160/240/∞: retain 30,655/9,029/2,720/1,743/1,414; forecast
+19,651/4,108/2,020/1,828/1,827. Bộ nhớ vô hạn retain thắng tuyệt đối
+(không restore, không evict); cap 240 forecast đã ngang retain; cap
+≤160 retain thua cả offload vì eviction 3,95–4,91 lần/job biến "giữ
+nguyên" thành offload bất đắc dĩ cộng hàng đợi. Forecast gần như không
+đổi từ cap 240 lên ∞ — nó chỉ cần bộ nhớ đúng lúc, không cần nhiều.
+
+**6. Chờ tool dài không giúp forecast nhiều như trực giác.** Trung vị
+chờ 1/3/6/12/24: forecast 1,957/1,956/2,020/2,054/2,038 — gần phẳng,
+vì cửa sổ prefetch cần thiết chỉ dài bằng thời gian bulk (~1,2 đơn vị);
+chờ dài hơn chỉ thêm cơ hội dự báo sai và giữ bộ nhớ idle. Retain cải
+thiện nhẹ theo chờ dài (2,720 ở 6 → 2,549 ở 24) vì ít job cùng chờ hơn
+trên mỗi đơn vị tải. Băng thông khôi phục là núm mạnh hơn: bw
+2/4/6/12/24 cho saving forecast so offload 17,1/42,6/29,5/22,6/16,0%
+— đỉnh ở băng thông trung bình, nơi restore đủ đắt để đáng giấu nhưng
+chưa đắt đến mức hàng đợi nuốt mọi chính sách.
+
+**7. Đảo ngược số công bố.** Giảm serving time 34,1–47,9%: nếu
+ToolKV xóa 100% chi phí restore-lộ + hàng đợi liên quan, chi phí đó
+chiếm 34,1–47,9% serving time baseline; xóa 80% thì chiếm
+42,6–59,9%; xóa 60% thì 56,8–79,8%. Tức ở baseline Continuum, ít nhất
+một phần ba thời gian phục vụ là chờ khôi phục/hàng đợi bộ nhớ chứ
+không phải tính toán — con số chỉ khả thi khi KV lớn, băng thông
+CPU↔GPU là nút thắt, và arrival rate đủ cao để bộ nhớ tranh chấp,
+đúng chế độ mô phỏng ở mục 1/5/6.
+
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -1043,11 +1120,15 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   phân phối + bộ điều khiển, lịch padded/null-aware + bucket + cân bằng
   thiết bị, đảo ngược latency.
 - `benchmarks/bench_null_expert.py` — 8 bảng null expert ở trên.
-- `tests/` — 236 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/tool_kv.py` — mô phỏng sự kiện rời rạc agent gọi tool:
+  retain/offload/forecast-overlap/cập nhật dự báo/oracle, trần bộ nhớ +
+  eviction, bulk prefetch + layerwise overlap, đảo ngược số công bố.
+- `benchmarks/bench_tool_kv.py` — 8 bảng forecast-overlap KV ở trên.
+- `tests/` — 254 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
   + 16 cluster-attention + 17 staged-search + 18 kv-precision
   + 17 append-distortion + 16 seal-kv + 23 pano-patches
-  + 16 shortlist-correction + 21 null-expert).
+  + 16 shortlist-correction + 21 null-expert + 18 tool-kv).
 
 ## Nguồn
 
@@ -1122,3 +1203,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   34,1–43,6%, loss 0,49 vs 0,90 là của tác giả công bố; repo này chỉ
   mô phỏng cơ chế hiệu chỉnh/lịch trên token tổng hợp, không chạy MoE
   hay kernel nào.
+- ToolKV: Turning Tool Waits into Scheduling Opportunities for
+  Programmatic Tool-Calling Agents, arXiv:2612.27994 (nộp 17/12/2026).
+  Số liệu giảm mean model-serving time 34,1–47,9% so Continuum là của
+  tác giả công bố; repo này chỉ mô phỏng cơ chế dự báo/chồng lấp/
+  eviction trên luồng job tổng hợp, không chạy vLLM/LMCache hay LLM nào.

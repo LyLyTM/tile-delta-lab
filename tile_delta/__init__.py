@@ -260,6 +260,17 @@ from .shortlist_correction import (
     zipf_tail_mass,
 )
 
+from .tool_kv import (
+    Job,
+    Metrics as ToolKVMetrics,
+    Turn,
+    compare_policies,
+    exposed_restore,
+    implied_exposed_share,
+    make_jobs,
+    simulate as simulate_tool_kv,
+)
+
 from .null_expert import (
     NullProfile,
     Slot,
@@ -284,7 +295,7 @@ from .null_expert import (
     schedule_padded,
 )
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 __all__ = [
     "DetectorConfig",
