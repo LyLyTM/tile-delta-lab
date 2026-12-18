@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 296 test
+python3 -m unittest discover -s tests      # 316 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -41,6 +41,7 @@ python3 benchmarks/bench_null_expert.py       # ~6 giây, bảng null expert MoE
 python3 benchmarks/bench_tool_kv.py           # ~14 giây, bảng forecast-overlap KV
 python3 benchmarks/bench_delta_softmax.py     # ~70 giây, bảng xóa chọn lọc theo khóa
 python3 benchmarks/bench_ark_routing.py       # ~35 giây, bảng định tuyến kernel Ark
+python3 benchmarks/bench_depth_interaction.py # ~31 giây, bảng tương tác attention→MLP theo độ sâu
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -1223,6 +1224,71 @@ cần softmax, nhu cầu khác nhau theo layer, và decode bị chi phối một
 phần bởi chi phí ngoài KV.
 
 
+## v0.19.0 — Tương tác attention→MLP biến mất theo độ sâu (Beyond Stability-style)
+
+Beyond Stability (arXiv:2612.26055, 16/12/2026) viết block Transformer
+dạng X′ = X + a_L·A(X) + b_L·M(H), H = X + c_L·A(X): a_L/b_L là hệ số
+co giãn residual (Depth-μP L^-1/2, CompleteP L^-1), c_L là lượng đầu
+ra attention đi vào đầu vào MLP. Block tuần tự chuẩn buộc c_L = a_L
+("tied"); tác giả chứng minh tương tác tích lũy
+b_L·Σ[M(X+c_L·A(X)) − M(X)] khi đó suy giảm theo độ sâu (Depth-μP
+O(L^-1/2); CompleteP O(L^-3/2) lúc khởi tạo, O(L^-1) sau một bước
+gradient), còn c_L = Θ(1) độc lập gỡ được hệ số suy giảm đó; lợi ích
+nhạy với c_L nên gate thích ứng signed SiLU/linear thắng sigmoid chỉ
+dương. Module `tile_delta/depth_interaction.py` mô phỏng cơ chế lúc
+khởi tạo: block ngẫu nhiên một token (attention tanh tuyến tính, MLP
+ReLU hai lớp), truyền đúng phân rã trên, không huấn luyện, không
+chuẩn hóa; mọi ô trung bình 4 seed, L = 4–1.024.
+
+**1. Dốc log-log khớp dự đoán tổng không kết hợp.** Tương tác tích
+lũy RMS: Depth-μP tied 0,314 → 0,025 (L=4 → 1.024, dốc khớp −0,454 so
+dự đoán −1/2), CompleteP tied 0,080 → 0,00002 (dốc −1,497 so −3/2).
+Hệ số độc lập c=1: Depth-μP phẳng 0,60–0,81 (dốc +0,036 — tương tác
+giữ O(1)), CompleteP còn suy giảm 0,284 → 0,019 (dốc −0,494): gỡ c
+khỏi a_L gỡ đúng một hệ số 1/a_L (tỉ lệ độc lập/tied ở L=1.024 là
+29,1× so √L=32 và 949× so L=1.024), nhưng với block ngẫu nhiên không
+kết hợp, CompleteP độc lập vẫn còn hệ số b_L·√L = L^-1/2 — muốn O(1)
+ở CompleteP cần thêm kết hợp/điều kiện của bài báo, không chỉ c=Θ(1).
+
+**2. Tách c không phá ổn định — ở c vừa.** RMS dòng residual cuối:
+CompleteP 1,13–1,18 mọi L và mọi chế độ (tied/độc lập trùng nhau tới
+2 chữ số); Depth-μP 1,61 → 2,96 tied, 1,67 → 3,10 độc lập (tương quan
+X với A/M làm dòng phình chậm, c=1 chỉ cộng ~5%). Đầu vào MLP RMS ở
+L=1.024: tied 1,97/1,13 so độc lập 2,14/1,30 (Depth/Complete) — H to
+hơn thấy rõ nhưng b_L nhỏ nên không nổ dòng. Quét c tại L=128: tương
+tác mỗi block tuyến tính theo c (0,091 ở c=0,125 → 3,049 ở c=4,
+Depth-μP; ReLU thuần nhất nên không bão hòa), nhưng RMS cuối Depth-μP
+2,65 (c≤0,25) → 2,82 (c=1) → 3,34 (c=2) → 5,73 (c=4): c quá tay phá
+ổn định Depth-μP, còn CompleteP miễn nhiễm (1,14–1,15 mọi c) vì
+b_L = 1/128 nuốt hết.
+
+**3. Tổng tương tác gần như không kết hợp.** Hệ số kết hợp
+‖ΣI‖/(√L·mean‖I‖) = 1,00–1,18 mọi chế độ/độ sâu: các block ngẫu
+nhiên cộng theo căn bậc hai, không cộng tuyến tính — đó là lý do dốc
+ở mục 1 là b_L·√L·c_L chứ không phải b_L·L·c_L. Block tuần tự tied ở
+L=1.024 vì thế hành xử như block parallel (tương tác 0,025/0,00002
+so dòng RMS ~3/1,1) nhưng vẫn trả chi phí tuần tự — đúng luận điểm
+"trả giá tuần tự, mất cả lợi ích tương tác lẫn lợi ích song song".
+
+**4. Hệ số tối ưu di chuyển theo nhiễu.** Mô hình đồ chơi tín
+hiệu+nhiễu (tương tác phải giao tín hiệu 1, nhiễu tỉ lệ c): c\* =
+0,99/0,92/0,80/0,50/0,20 khi nhiễu 0,1/0,3/0,5/1/2; MSE tại c=1 bằng
+MSE tối ưu khi nhiễu ≤0,3 nhưng bằng cả việc tắt tương tác (MSE 1,0)
+khi nhiễu = 1 và tệ gấp 17 lần tối ưu khi nhiễu = 2. "c=1 độc lập" là
+điểm khởi đầu, không phải hằng số — khớp quan sát của tác giả rằng c
+tốt nhất đổi theo độ sâu/quá trình huấn luyện.
+
+**5. Gate sigmoid thua vì dấu, không vì độ lớn.** Khi hệ số tối ưu
+c\* có 40% âm, MSE sau khi khớp thang tối ưu cho từng họ gate:
+linear 0,192 < signed SiLU 0,391 < sigmoid 0,717 < cố định 0,986.
+Sigmoid không bao giờ âm (0% gate âm, MSE riêng phần âm 1,627) nên
+mọi c\* âm đều sai ít nhất |c\*|; signed SiLU âm được nhưng sàn
+−0,278·thang chặn nó (MSE phần âm 0,596), linear không sàn nên thắng
+trong mô hình này. Ngược lại khi c\* toàn dương, sigmoid 0,033 thắng
+linear 0,192 — gate chỉ dương chỉ là lựa chọn sai khi bài toán thật
+sự cần attention chống lại đầu vào MLP, và tỉ lệ âm càng cao khoảng
+cách càng mở (neg 0,1: 0,224 so 0,192; neg 0,5: 0,858 so 0,194).
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -1313,12 +1379,17 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   softmax/state cố định + gate cos, mô hình bộ nhớ/decode theo layer,
   đảo ngược số công bố.
 - `benchmarks/bench_ark_routing.py` — 8 bảng định tuyến kernel Ark.
-- `tests/` — 296 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/depth_interaction.py` — block attention/MLP ngẫu nhiên,
+  residual scaling Depth-μP/CompleteP, hệ số tương tác tied/độc lập/
+  parallel, dốc log-log theo độ sâu, độ nhạy hệ số, họ gate
+  sigmoid/linear/signed-SiLU.
+- `benchmarks/bench_depth_interaction.py` — 8 bảng tương tác theo độ sâu.
+- `tests/` — 316 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
   + 16 cluster-attention + 17 staged-search + 18 kv-precision
   + 17 append-distortion + 16 seal-kv + 23 pano-patches
   + 16 shortlist-correction + 21 null-expert + 18 tool-kv
-  + 19 delta-softmax + 23 ark-routing).
+  + 19 delta-softmax + 23 ark-routing + 20 depth-interaction).
 
 ## Nguồn
 
@@ -1409,3 +1480,9 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   FlashAttention-4 là của tác giả công bố; repo này chỉ mô phỏng cơ
   chế định tuyến hai bộ nhớ trên luồng needle/filler tổng hợp, không
   chạy LLM hay kernel nào.
+- Beyond Stability: Attention-to-MLP Interaction in Infinite-Depth
+  Transformers, arXiv:2612.26055 (nộp 16/12/2026). Kết quả suy giảm
+  O(L^-1/2)/O(L^-1), hệ số độc lập giữ tương tác và gate signed
+  SiLU/linear thắng sigmoid là của tác giả công bố; repo này chỉ mô
+  phỏng cơ chế lúc khởi tạo trên block ngẫu nhiên một token, không
+  huấn luyện Transformer nào.

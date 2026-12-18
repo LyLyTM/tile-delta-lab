@@ -332,7 +332,25 @@ from .ark_routing import (
     run_many as run_ark_routing_many,
 )
 
-__version__ = "0.18.0"
+from .depth_interaction import (
+    GATES as DEPTH_GATES,
+    SCHEMES as DEPTH_SCHEMES,
+    Block as DepthBlock,
+    DepthMetrics,
+    coeff_mse,
+    fit_slope,
+    gate_fit,
+    gate_value,
+    interaction_coeff,
+    make_blocks,
+    optimal_coeff,
+    predicted_slope,
+    residual_scale,
+    run_depth,
+    simulate as simulate_depth,
+)
+
+__version__ = "0.19.0"
 
 __all__ = [
     "DetectorConfig",
