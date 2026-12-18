@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 125 test
+python3 -m unittest discover -s tests      # 143 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -32,6 +32,7 @@ python3 benchmarks/bench_decision_router.py # ~45 giây, bảng hiệu chuẩn/a
 python3 benchmarks/bench_reanchor.py        # ~20 giây, bảng tái neo thích ứng DARC-style
 python3 benchmarks/bench_cluster_attention.py # ~38 giây, bảng ước lượng attention cụm bậc hai
 python3 benchmarks/bench_staged_search.py  # ~18 giây, bảng tìm kiếm theo giai đoạn
+python3 benchmarks/bench_kv_precision.py   # ~10 giây, bảng nén KV hỗn hợp độ chính xác
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -571,6 +572,85 @@ trị thật) là 0,917 cho beam 4×4: tín hiệu nội tại tương quan 0,7 
 lấy 0,884, phần còn lại không mua được bằng tín hiệu tốt hơn mà
 phải mua bằng ngân sách.
 
+## v0.10.0 — Nén KV theo năng lượng query (DEFECT-style)
+
+DEFECT (arXiv:2612.22714, 14/12/2026) lấy mỗi cặp tọa độ pre-RoPE làm
+đơn vị học codebook/phân bổ độ chính xác/lưu trữ, trọng số hóa lỗi tái
+tạo theo năng lượng query khi hiệu chuẩn ngoại tuyến, và dùng bộ giải
+toàn cục gán độ chính xác hỗn hợp theo ngân sách cache khóa. Tác giả
+báo 2,13 bits/phần tử (BPE) cạnh tranh baseline 2,41–4,61 BPE, cache
+KV giảm 7,33× so BF16, speedup tối đa 1,59× trên A800 batch lớn. Repo
+mô phỏng lõi rate–distortion trên cặp tổng hợp: mỗi cặp có hiệp phương
+sai khóa Σ (độ trải, dị hướng, hướng) và moment bậc hai query W (năng
+lượng, dị hướng, hướng); lỗi logit attention của cặp là
+E[(q·δ)²] = trace(W·E[δδᵀ]). Đường cong giải tích tốc độ cao
+D(b) = A·2^-b (b = bit/cặp) cộng codebook Lloyd thật huấn luyện trên
+khóa lấy mẫu, neo ngân sách 2,13 BPE = 4,26 bit/cặp, 64 cặp, 20 seed/ô.
+
+**1. Giá trị của hiệu chuẩn query là độ lệch giữa các cặp, và nó nhân
+lên chứ không cộng.** Ở 4,26 bit/cặp, tỉ lệ méo so phân bổ đầy đủ
+(water-filling theo hằng số thật √(det W·det Σ)): không lệch (mọi cặp
+giống nhau) uniform/key-only/query-only đều ≈1,00 — không có gì để
+phân bổ. Lệch lognormal σ=0,5 cả hai phía: uniform 1,30, key-only
+1,14, query-only 1,13. σ=1,0: uniform **2,79**, key-only 1,69,
+query-only 1,64. σ=1,5: uniform **9,46**, key-only 3,11. Lệch một
+phía phơi bày điểm mù của heuristic: chỉ khóa lệch (σ khóa 1, query
+0) key-only đạt 1,004 còn query-only 1,64 ngang uniform; chỉ query
+lệch thì ngược lại (key-only 1,69 = uniform, query-only 1,000).
+Heuristic theo phương sai khóa — cách làm phổ biến mà DEFECT phê
+phán — mù hoàn toàn trước nửa còn lại của bài toán. Tỉ lệ gần như
+không đổi theo BPE (uniform/full 2,61 ở 1 BPE → 2,80 ở 3–4 BPE): phân
+bổ tốt tương đương mua thêm ~1,5 bit/cặp ở mọi ngân sách.
+
+**2. Cặp là đơn vị đúng khi dị hướng cao; căn chỉnh trục quyết định
+phần còn lại.** Lượng tử vô hướng từng chiều (chia bit tối ưu giữa hai
+tọa độ) so VQ cặp: dị hướng 1 (đẳng hướng) tỉ lệ hằng số 1,01; dị
+hướng 4 là 1,30; dị hướng 16 là **2,79** — tương quan trong cặp RoPE
+là thứ lượng tử từng chiều không thấy. Codebook không trọng số (tối
+thiểu MSE khóa) so codebook trọng số query: dị hướng 16, trục query
+thẳng trục khóa 3,24× tệ hơn, ngẫu nhiên 2,84×, nhưng trục query
+chéo trục khóa chỉ 0,996 — khi query nhìn vào hướng khóa yếu, lỗi
+codebook thường dồn vào hướng khóa mạnh mà query không đọc nên gần
+như miễn phí. Với VQ trọng số đầy đủ, hằng số √(det W·det Σ) không
+phụ thuộc căn chỉnh chút nào (định lý, kiểm chứng trong test): hiệu
+chuẩn query xóa hẳn biến số hướng.
+
+**3. Codebook thật: trọng số query thắng ~2× từng cặp, nhưng đầu-cuối
+phân bổ mới là đòn bẩy lớn.** Lloyd trên một cặp dị hướng (var khóa
+8/0,5, năng lượng query 10 dị hướng 16, lệch trục): lỗi trọng số ở
+2/4/6 bit/cặp là 5,66/2,01/0,61 không trọng số so **3,22/0,98/0,29**
+có trọng số (1,76–2,11×); mỗi 2 bit thêm giảm lỗi ~3,3× thay vì 4×
+lý tưởng tốc độ cao. Nhưng đầu-cuối (16 cặp, 128 token, ~2,13 BPE,
+codebook thật): uniform+không trọng số logit RMSE 0,538/KL softmax
+0,175; uniform+có trọng số 0,558/0,166 (không thắng rõ); phân bổ DP
+toàn cục + có trọng số **0,402/0,085**, DP + không trọng số
+0,398/0,085 — phân bổ cắt KL một nửa, còn metric codebook gần như
+không phân biệt được ở quy mô này vì cặp quan trọng đã được cấp đủ
+bit để lỗi của chúng nhỏ. Thứ tự ưu tiên khi triển khai: bộ giải phân
+bổ trước, codebook trọng số sau.
+
+**4. Bộ giải toàn cục gần như miễn phí; làm tròn water-filling thì
+không.** Phân bổ nguyên so optimum liên tục: DP và greedy biên lợi
+ích trùng nhau tới 3 chữ số ở mọi BPE (1,019–1,021 — chi phí nguyên
+hóa ~2%), trong khi làm tròn water-filling rồi sửa drift là
+1,046/1,027/**1,123** ở BPE 1/2,13/4. Ở 1 BPE, DP cho 17/64 cặp về
+0 bit (bỏ hẳn cặp ít năng lượng) — mixed precision cực đoan là tối ưu
+ở ngân sách thấp, không phải lỗi. Hiệu chuẩn cũ đi: năng lượng query
+thật lệch lognormal σ so lúc hiệu chuẩn, phân bổ cũ/oracle là
+1,03/1,12/1,58/2,76 ở σ=0,25/0,5/1,0/1,5 — vẫn thắng key-only
+(1,74/1,90/2,70/4,89) và uniform ở mọi mức, nên hiệu chuẩn query
+không cần tươi, chỉ cần đúng thứ hạng độ lớn.
+
+**5. Overhead codebook chỉ biến mất ở ngữ cảnh dài — và số 7,33× tự
+khai điều đó.** Codebook riêng từng cặp/head (phân bổ DP 2,13 BPE
+nhãn, 32 cặp/head): BPE hiệu dụng ở ngữ cảnh 128/512/2.048/8.192/
+32.768 là **7,63/3,50/2,47/2,21/2,15** — dưới ~8k token, codebook ăn
+hết lợi ích nén (chỉ còn giảm 2,10× ở 128 token). Đảo ngược số liệu
+DEFECT: 2,13 BPE nhãn thuần túy sẽ giảm 16/2,13 = 7,51×, tác giả báo
+7,33× nên overhead hàm ý chỉ **0,053 BPE** — khớp ngữ cảnh dài hàng
+chục nghìn token hoặc codebook dùng chung giữa các head/lớp; ở ngữ
+cảnh ngắn con số đó không thể đúng với codebook riêng từng cặp.
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -618,9 +698,15 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   Best-of-N/beam tín hiệu nội tại/staged base-completion + đáp án mốc,
   kế toán ngân sách segment, prune-error/p-regret.
 - `benchmarks/bench_staged_search.py` — 8 bảng tìm kiếm theo giai đoạn ở trên.
-- `tests/` — 125 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/kv_precision.py` — cặp pre-RoPE tổng hợp (hiệp phương sai
+  khóa + năng lượng query), đường cong rate–distortion giải tích, phân
+  bổ uniform/key-only/query-only/water-filling/greedy/DP, codebook
+  Lloyd có/không trọng số query, lỗi attention đầu-cuối, kế toán
+  overhead codebook theo ngữ cảnh.
+- `benchmarks/bench_kv_precision.py` — 8 bảng nén KV ở trên.
+- `tests/` — 143 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
-  + 16 cluster-attention + 17 staged-search).
+  + 16 cluster-attention + 17 staged-search + 18 kv-precision).
 
 ## Nguồn
 
@@ -666,3 +752,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   Best-of-N/Beam/Suffix MH và +18,3 điểm toán thi đấu là của tác giả
   công bố; repo này chỉ mô phỏng cơ chế tìm kiếm theo giai đoạn trên
   cây suy luận tổng hợp, không chạy LLM nào.
+- DEFECT: Query-Calibrated Mixed-Precision KV Cache Compression for
+  Long-Context LLM Serving, arXiv:2612.22714 (nộp 14/12/2026). Số liệu
+  2,13 BPE / giảm 7,33× / speedup 1,59× là của tác giả công bố; repo
+  này chỉ mô phỏng cơ chế phân bổ/codebook trên cặp tổng hợp Gaussian,
+  không chạy LLM hay kernel Triton nào.

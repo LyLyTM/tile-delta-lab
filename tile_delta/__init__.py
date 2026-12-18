@@ -151,7 +151,28 @@ from .decision_router import (
     utilities_from_state,
 )
 
-__version__ = "0.9.0"
+from .kv_precision import (
+    Pair,
+    alloc_dp,
+    alloc_greedy,
+    alloc_uniform,
+    alloc_waterfill,
+    attention_error,
+    distortion,
+    effective_bpe,
+    implied_overhead_bpe,
+    make_pairs,
+    pair_constant,
+    quantize,
+    sample_keys,
+    sample_queries,
+    scalar_constant,
+    strategy_bits,
+    train_codebook,
+    weighted_error,
+)
+
+__version__ = "0.10.0"
 
 __all__ = [
     "DetectorConfig",
