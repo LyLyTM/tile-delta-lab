@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 143 test
+python3 -m unittest discover -s tests      # 160 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -33,6 +33,7 @@ python3 benchmarks/bench_reanchor.py        # ~20 giây, bảng tái neo thích 
 python3 benchmarks/bench_cluster_attention.py # ~38 giây, bảng ước lượng attention cụm bậc hai
 python3 benchmarks/bench_staged_search.py  # ~18 giây, bảng tìm kiếm theo giai đoạn
 python3 benchmarks/bench_kv_precision.py   # ~10 giây, bảng nén KV hỗn hợp độ chính xác
+python3 benchmarks/bench_append_distortion.py # ~50 giây, bảng méo quan sát khi append
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -651,6 +652,64 @@ DEFECT: 2,13 BPE nhãn thuần túy sẽ giảm 16/2,13 = 7,51×, tác giả bá
 chục nghìn token hoặc codebook dùng chung giữa các head/lớp; ở ngữ
 cảnh ngắn con số đó không thể đúng với codebook riêng từng cặp.
 
+## v0.11.0 — Đúng output hiện tại, sai khối lượng lịch sử (AOD-style)
+
+AOD (arXiv:2612.27765, 17/12/2026) chỉ ra nén KV có thể giữ đúng output
+attention hiện tại nhưng sai partition mass lịch sử (mẫu số softmax) —
+lỗi chỉ lộ khi append token mới, vì khối lượng token mới chính xác bị
+trộn với lịch sử đã lệch thang. Phân bổ mixed-precision theo méo quan
+sát được trong tương lai thay vì lỗi output hiện tại giảm KL next-token
+held-out ~10–12% cùng trần lưu trữ (Qwen2.5-7B/Llama-3.1-8B), block lịch
+sử nén độc lập không tích lũy lỗi chéo block. Mô phỏng ở đây: 32 block
+lịch sử tổng hợp (khối lượng, centroid value, độ nhạy log-mass), nén b
+bit làm lệch khối lượng nhân tính exp(δ), δ sd tỉ lệ 2^(−b/2); block có
+centroid gần trung bình output (mean-like) gần như vô hình với lỗi hiện
+tại nhưng lộ nguyên khi append. Phân bổ uniform/lỗi-hiện-tại/AOD
+(hiện tại + λ·partition)/partition-only/oracle biết trước share append,
+ngân sách 64 bit, sàn 1 bit/block, 16 seed × 250 trial/ô.
+
+**1. Lệch thang chung vô hình tuyệt đối — cho tới khi append.** Lịch sử
+bị nhân thang c: lỗi output hiện tại đúng bằng 0 với mọi c (định lý),
+nhưng c=1,2, lever append 1,5: lỗi 0,023/0,055/0,068/0,046 ở share
+append 0,1/0,3/0,5/0,8 — cực đại quanh share 0,5, khi khối lượng mới và
+cũ comparable; share quá lớn thì lịch sử bị pha loãng nên lỗi lại giảm.
+
+**2. AOD là đánh đổi, không phải thắng miễn phí.** Mean-like 40%, share
+0,8: AOD (λ=1) future MSE 0,00033 so phân bổ lỗi-hiện-tại 0,00038
+(−12%) nhưng current MSE tệ hơn 0,00375 so 0,00364 (+3%); share 0,3 AOD
+còn thua nhẹ cả tương lai (0,00205 so 0,00203) vì λ=1 quá tay cho share
+thấp; share 0,5 AOD 0,00132 ngang oracle biết trước share. λ quét ở
+share 0,3: λ=0 tốt nhất, λ=30 future tệ +35% — trọng số partition phải
+theo share/lever kỳ vọng, không cố định.
+
+**3. Lợi ích sống nhờ block mean-like.** Share 0,8, tỉ lệ future
+AOD/current theo tỉ lệ mean-like 0/0,2/0,4/0,6/0,8:
+0,988/0,925/0,882/0,729/0,721, trong khi current tệ dần
+1,000/1,008/1,028/1,059/1,111. Không có block vô hình thì AOD không có
+gì để sửa; càng nhiều khối lượng nằm ở block centroid-gần-trung-bình,
+phân bổ lỗi-hiện-tại càng bỏ đói đúng chỗ sẽ lộ khi append.
+
+**4. Lever append quyết định dấu.** Share 0,3, future MSE AOD/current:
+lever 0 → 1,046 (AOD thua), lever 1,5 → 1,010, lever 3,0 → 0,940. Token
+append càng khác lịch sử, sai partition mass càng đắt; append cùng phân
+phối value với lịch sử thì méo AOD gần như không tồn tại.
+
+**5. Partition-only là cực đoan sai; độc lập block là thật nhưng mong
+manh.** Phân bổ chỉ theo partition cho log-partition var thấp nhất
+0,0015 (AOD 0,0020, current 0,0027) nhưng future MSE tệ nhất trong ba
+chiến lược ở mọi share — khối lượng đúng không thay được value đúng.
+Lỗi block độc lập tự triệt: log-partition var n=8/32/128 block là
+0,0179/0,0051/0,0031; nhưng tương quan codebook dùng chung ρ=1 giữ
+0,067/0,053/0,052 không giảm theo n — tuyên bố "không tích lũy lỗi chéo
+block" của AOD đúng đúng khi lỗi thật sự độc lập, và sụp nếu codebook
+chung gieo bias cùng dấu. Ngân sách bằng sàn (32 bit) mọi chiến lược
+giống hệt nhau (future 0,0215); lợi thế AOD ở share 0,5 giữ ~5% từ
+48–128 bit. Đảo ngược KL giảm 10–12%: hàm ý ~20–24% méo nằm ở thành
+phần partition vô hình với phân bổ hiện tại (mô hình hai thành phần,
+gain tái phân bổ một bit) — khớp chế độ mean-like/share cao ở trên,
+không phải mọi workload.
+
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -704,9 +763,14 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   Lloyd có/không trọng số query, lỗi attention đầu-cuối, kế toán
   overhead codebook theo ngữ cảnh.
 - `benchmarks/bench_kv_precision.py` — 8 bảng nén KV ở trên.
-- `tests/` — 143 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/append_distortion.py` — block lịch sử tổng hợp, hệ số méo
+  hiện tại/partition/tương lai, phân bổ uniform/current/AOD/partition/
+  oracle, bất biến lệch thang chung, tương quan codebook, đảo ngược KL.
+- `benchmarks/bench_append_distortion.py` — 8 bảng méo khi append ở trên.
+- `tests/` — 160 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
-  + 16 cluster-attention + 17 staged-search + 18 kv-precision).
+  + 16 cluster-attention + 17 staged-search + 18 kv-precision
+  + 17 append-distortion).
 
 ## Nguồn
 
@@ -757,3 +821,7 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   2,13 BPE / giảm 7,33× / speedup 1,59× là của tác giả công bố; repo
   này chỉ mô phỏng cơ chế phân bổ/codebook trên cặp tổng hợp Gaussian,
   không chạy LLM hay kernel Triton nào.
+- AOD: Append-Observational Distortion for KV Cache Compression,
+  arXiv:2612.27765 (nộp 17/12/2026). Số liệu KL giảm ~10–12% / giảm 4×
+  lưu trữ KV là của tác giả công bố; repo này chỉ mô phỏng cơ chế
+  partition-mass trên block lịch sử tổng hợp, không chạy LLM nào.

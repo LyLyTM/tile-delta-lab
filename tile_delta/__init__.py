@@ -172,7 +172,23 @@ from .kv_precision import (
     weighted_error,
 )
 
-__version__ = "0.10.0"
+from .append_distortion import (
+    Block,
+    alloc_greedy as alloc_greedy_append,
+    alloc_uniform as alloc_uniform_append,
+    coeff_current,
+    coeff_future,
+    coeff_partition,
+    common_scale_error,
+    distortion as append_distortion,
+    implied_partition_share,
+    make_blocks,
+    output_mean,
+    simulate as simulate_append,
+    strategy_bits,
+)
+
+__version__ = "0.11.0"
 
 __all__ = [
     "DetectorConfig",
