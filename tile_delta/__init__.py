@@ -78,6 +78,18 @@ from .phase_moe import (
     simulate_scheduler,
 )
 
+from .reanchor import (
+    Field,
+    FieldConfig,
+    RunResult,
+    aggregate as aggregate_runs,
+    implied_fixed_fraction,
+    predict,
+    reference_trajectory,
+    run_many,
+    run_strategy,
+    spearman,
+)
 from .decision_router import (
     Case,
     DecisionConfig,
@@ -140,4 +152,14 @@ __all__ = [
     "lift_cost",
     "make_prototypes",
     "run_decoder",
+    "Field",
+    "FieldConfig",
+    "RunResult",
+    "aggregate_runs",
+    "implied_fixed_fraction",
+    "predict",
+    "reference_trajectory",
+    "run_many",
+    "run_strategy",
+    "spearman",
 ]

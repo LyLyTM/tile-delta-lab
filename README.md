@@ -22,13 +22,14 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 74 test
+python3 -m unittest discover -s tests      # 92 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
 python3 benchmarks/bench_simplex_flow.py   # ~80 giây, bảng khôi phục posterior simplex
 python3 benchmarks/bench_phase_moe.py      # ~100 giây, bảng expert explosion theo pha
 python3 benchmarks/bench_decision_router.py # ~45 giây, bảng hiệu chuẩn/abstain decision router
+python3 benchmarks/bench_reanchor.py        # ~20 giây, bảng tái neo thích ứng DARC-style
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -368,6 +369,70 @@ Trung bình xác suất qua K vòng dịch cyclic khôi phục accuracy 0,618–
 phân phối) — đúng giá K lần forward mà layout throughput cố tránh, nên
 chỉ đáng khi thiên vị vị trí đo được là thật.
 
+## v0.7.0 — Cache quỹ đạo: khi nào phải đánh giá lại? (DARC-style)
+
+DARC (arXiv:2612.29444, 17/12/2026) tăng tốc video world model ở biên
+bằng cách bỏ qua lần đánh giá neural trên quỹ đạo lấy mẫu: mỗi lần đánh
+giá thật vừa làm anchor dự đoán output, vừa cho defect (sai số dự đoán
+trước khi gọi) để hiệu chuẩn độ tin cậy; phơi nhiễm tích lũy vượt
+ngưỡng thì buộc tái neo. Tác giả báo tín hiệu định tuyến Spearman
+ρ=0,95 với sai số tái sử dụng của chính phương pháp (cache trước
+≤0,50), tăng tốc 2,4–3,0× và giảm 59–70% năng lượng trên Jetson AGX
+Thor. Repo mô phỏng cơ chế trên trường ODE tổng hợp 8 chiều, 320 bước:
+tâm chuyển động có pha chậm và đợt bùng tốc ×4 (25% quỹ đạo), chiến
+lược cache cố định k bước vs tái neo thích ứng theo phơi nhiễm
+(scale × độ dài đường đi từ anchor, scale hiệu chuẩn EMA từ defect),
+24 seed/ô. Sai số tái sử dụng thật chỉ đo ngoại tuyến để phân tích —
+đúng điểm mù mà DARC nêu: khi bỏ qua đánh giá thì không quan sát được.
+
+**1. Tín hiệu tuổi bước là tín hiệu yếu — khớp tuyên bố của DARC.**
+Spearman với sai số tái sử dụng thật: tuổi bước từ anchor ρ=0,416,
+tốc độ trường hiện tại 0,524, khoảng cách latent từ anchor 0,821,
+phơi nhiễm tích lũy 0,862, độ thay đổi dự đoán 0,881. Cache cố định
+theo k về bản chất định tuyến bằng tín hiệu tệ nhất trong các tín hiệu
+rẻ; hình học latent/predicted-change mang gần hết thông tin. Mô phỏng
+chưa chạm 0,95 của DARC nhưng thứ hạng tín hiệu trùng khớp.
+
+**2. Thích ứng thắng ở đuôi sai số, không thắng mọi metric.** Ở ngân
+sách tương đương ~54–57 lần đánh giá: cố định k=6 sai số tái sử dụng
+trung bình 1,264/tối đa 12,73, thích ứng τ=0,6 là 0,717/8,59; ở
+~36–40 lần: k=8 là 2,361/19,46, thích ứng τ=1,6 là 1,574/10,96. Nhưng
+độ lệch quỹ đạo tối đa chỉ thắng nhẹ (1,37 so 1,53; 2,47 so 2,88) và
+sai số cuối nhiễu vì trường co rút tự tha thứ lỗi cũ — chất lượng cuối
+là metric khoan dung nhất, đuôi sai số mỗi bước mới là nơi cache cố
+định trả giá.
+
+**3. Hiệu chuẩn từ defect là phần không thể bỏ.** Scale ban đầu sai
+~400× (0,05): đóng băng scale thì chỉ đánh giá 14,8/320 bước, sai số
+tái sử dụng 9,276, lệch tối đa 7,03; hiệu chuẩn EMA từ defect khôi
+phục về 65,0 lần đánh giá, sai số 0,720 — gần điểm vận hành đúng.
+Scale sai ngược (20): đóng băng thì không bao giờ bỏ qua được bước nào
+(320/320, mất sạch speedup), hiệu chuẩn về 68,9 lần. Ngưỡng phơi nhiễm
+không có ý nghĩa tuyệt đối; nó chỉ có nghĩa sau khi defect neo nó vào
+thang sai số thật.
+
+**4. Ngân sách tự điều chỉnh theo độ khó — và theo dịch chuyển chế
+độ.** Cùng τ=0,35: trường không bùng tốc tốn 29,9 lần đánh giá, bùng
+×2 tốn 46,0, ×4 tốn 67,8, ×8 tốn 103,3. Tốc độ trường nhân 3 từ giữa
+quỹ đạo (ngưỡng chỉnh từ trước): cố định k=4 sai số tái sử dụng nổ
+6,828 (tối đa 115,84, lệch 9,33), thích ứng tự chi thêm 121,5 so 67,8
+lần đánh giá và giữ sai số 0,591. Cache cố định cam kết ngân sách
+trước khi biết độ khó; tái neo cam kết sai số và để ngân sách trôi.
+
+**5. Ngoại suy bậc cao không miễn phí.** Dự đoán giữ nguyên (bậc 0)
+dưới điều khiển thích ứng tốn 149,6 lần đánh giá so 67,8 của ngoại suy
+tuyến tính — defect lớn làm scale hiệu chuẩn phình và hệ tự đánh giá
+dày hơn. Bậc hai giảm còn 52,7 lần nhưng sai số tái sử dụng tăng
+0,543→0,772 và tối đa 8,06: ngoại suy cong qua đợt bùng tốc thì vượt
+lố. Bậc một là điểm ngọt trong mô phỏng này.
+
+**6. Trường đồng nhất: phí thích ứng gần như biến mất.** Không bùng
+tốc, thích ứng τ=0,05 tốn 74,2 lần, lệch tối đa 0,016 so cố định k=4
+80 lần/0,024 — vẫn thắng nhẹ nhờ giai đoạn chuyển tiếp đầu quỹ đạo.
+Đảo ngược speedup DARC: 2,4× ở tỉ lệ đánh giá 0,30 hàm ý chi phí cố
+định ≈16,7% tổng; 3,0× ở 0,25 hàm ý ≈11,1% — phần không bỏ qua được
+(solver, scheduling, decode) vẫn là trần, như mọi cache.
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -402,8 +467,12 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   chuẩn (ECE/Brier/NLL, temperature scaling), abstain theo chi phí, lỗi
   tương quan, thiên vị vị trí + trung bình hoán vị.
 - `benchmarks/bench_decision_router.py` — 8 bảng hiệu chuẩn/abstain ở trên.
-- `tests/` — 74 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
-  + 14 simplex-flow + 12 phase-moe + 14 decision-router).
+- `tile_delta/reanchor.py` — trường ODE tổng hợp có bùng tốc, cache cố
+  định/thích ứng theo phơi nhiễm hiệu chuẩn defect, tín hiệu định tuyến
+  Spearman, đảo ngược speedup.
+- `benchmarks/bench_reanchor.py` — 8 bảng tái neo thích ứng ở trên.
+- `tests/` — 92 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+  + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor).
 
 ## Nguồn
 
@@ -434,3 +503,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   Kiến trúc hai layout accuracy/throughput là của hãng công bố; repo này
   chỉ mô phỏng cơ chế hiệu chuẩn/abstain trên bài toán quyết định tổng
   hợp, không chạy model thật.
+- DARC: Accelerating Video World Models at the Edge via
+  Defect-Adaptive Reanchoring, arXiv:2612.29444 (nộp 17/12/2026). Số
+  liệu ρ=0,95 / 2,4–3,0× / giảm 59–70% năng lượng là của tác giả công
+  bố; repo này chỉ mô phỏng cơ chế tái neo trên trường ODE tổng hợp,
+  không chạy world model thật.
