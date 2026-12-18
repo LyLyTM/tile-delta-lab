@@ -205,7 +205,39 @@ from .seal_kv import (
     uniform_levels,
 )
 
-__version__ = "0.12.0"
+from .pano_patches import (
+    Coverage,
+    Patch,
+    analytic_mean_coverage,
+    angular_distance,
+    attention_pair_ratio,
+    band_coverage,
+    coverage_counts,
+    coverage_stats,
+    direction,
+    encode_2d,
+    encode_3d,
+    encoding_distance,
+    equirect_area_ratio,
+    equirect_patches,
+    equirect_stretch,
+    fibonacci_sphere,
+    gnomonic_radial_scale,
+    gnomonic_tangential_scale,
+    implied_patch_area_ratio,
+    lat_lon,
+    mean_coverage_from_redundant,
+    patch_corner_angle,
+    polar_area_share,
+    polar_patch_share,
+    pole_pair,
+    row_latitudes,
+    seam_pair,
+    tangent_adjusted_patches,
+    tangent_legacy_patches,
+)
+
+__version__ = "0.13.0"
 
 __all__ = [
     "DetectorConfig",

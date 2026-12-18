@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 176 test
+python3 -m unittest discover -s tests      # 199 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -35,6 +35,7 @@ python3 benchmarks/bench_staged_search.py  # ~18 giây, bảng tìm kiếm theo 
 python3 benchmarks/bench_kv_precision.py   # ~10 giây, bảng nén KV hỗn hợp độ chính xác
 python3 benchmarks/bench_append_distortion.py # ~50 giây, bảng méo quan sát khi append
 python3 benchmarks/bench_seal_kv.py          # ~15 giây, bảng sealed-block/offset/trellis
+python3 benchmarks/bench_pano_patches.py     # ~30 giây, bảng hình học patch cầu
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -772,6 +773,65 @@ retrieval không suy ra được từ NMSE: trellis NMSE tốt hơn scalar nhưn
 retrieval lệch thang 1,0 chỉ 0,190.
 
 
+## v0.13.0 — Patch trên mặt cầu: cực không cần nhiều token (PanoViT-style)
+
+PanoViT (arXiv:2612.27824, 17/12/2026) chỉ ra tangent patch đặt trên
+lưới equirectangular cũ giữ nguyên vị trí/stride nên gần cực bị lấy mẫu
+thừa nghiêm trọng; điều chỉnh cách lấy mẫu tangent giảm overlap
+81,5% → 1,3%, số patch −36,1%, cộng 3D RoPE theo hình học cầu liên tục.
+Mô phỏng ở đây thuần hình học: 12.000 điểm Fibonacci diện tích bằng
+nhau trên mặt cầu đơn vị, ba layout cùng độ phân giải danh nghĩa
+(rows=16, nửa góc patch 5,625°) — chữ nhật equirectangular, vuông
+tangent trên tâm lưới cũ (legacy), vuông tangent với số patch mỗi hàng
+tỉ lệ cos(vĩ độ) (adjusted) — đếm coverage, diện tích khối đặc dạng
+đóng, méo hình, và mã vị trí 2D (lon/lat) so 3D (xyz).
+
+**1. Legacy thừa mẫu toàn cầu 36%, nhưng ở cực là 87%.** Coverage trung
+bình legacy 1,566 (giới hạn dạng đóng π/2 khi rows tăng: 1,549/1,566/
+1,569 ở rows 8/16/32) nên tỉ lệ diện tích lấy mẫu lại là 0,361, max
+coverage 16 tại cực. Theo băng vĩ độ: 0–30° là 1,045, 30–60° là 1,432,
+60–75° là 2,643, 75–90° là **7,495** (thừa 86,7%). Vùng |lat|>60° chỉ
+chiếm 13,4% diện tích cầu nhưng giữ 37,5% tâm patch legacy.
+
+**2. Hàng cos(vĩ độ) tái lập gần đúng hai số của tác giả.** Adjusted:
+512 → 328 patch (−35,9%, tác giả −36,1%), coverage trung bình 1,003,
+thừa 0,027 ở rows=16 và **0,014 ở rows=32** (tác giả 1,3%), max
+coverage 3. Cặp attention còn 0,408 lần theo bình phương tỉ lệ patch.
+Nhưng đổi lại có lỗ: chỉ phủ 97,55% mặt cầu ở rows=16 (98,58% ở
+rows=32) vì làm tròn số patch/hàng và biên hàng không khớp; phóng patch
+×1,1 phủ 99,64% nhưng thừa nhảy 0,178, thu ×0,9 thừa 0,006 nhưng phủ
+chỉ 80,79%. Không có điểm nào vừa phủ kín vừa thừa ~1% ở độ phân giải
+này bằng patch vuông đều — overlap thấp và coverage kín là hai mục
+tiêu căng nhau. Hàng equal-area (đều theo sin vĩ độ) còn tệ hơn:
+402 patch, thừa 0,250, phủ 92,14%.
+
+**3. Equirectangular phủ kín tuyệt đối nhưng méo theo cos.** Chữ nhật
+lon/lat tile mặt cầu đúng coverage 1,000, thừa 0 — cái giá là diện
+tích patch tỉ lệ cos(vĩ độ): ở 60° còn 0,500, 75° còn 0,259, 85° còn
+0,087, kéo giãn ngang 2,0×/3,86×/11,47×, hệ số biến thiên diện tích
+patch 0,479. Tangent patch mọi patch bằng diện tích (CV=0) và méo
+gnomonic ở góc patch rows=16 chỉ 1,0194× — hình học tangent gần như
+miễn phí, vấn đề duy nhất là đặt tâm ở đâu.
+
+**4. Mã vị trí 2D nhảy ở seam và cực, 3D thì không — trừ khi tần số
+nguyên.** Bước 0,01 rad, tần số hình học kiểu RoPE: khoảng cách mã 2D
+ở xích đạo 0,0298 nhưng qua seam lon=±π là 0,5245 và qua cực 0,4893
+(gấp ~17×); mã 3D đều 0,0243 ở cả ba nơi. Tần số nguyên sửa được seam
+(0,0413, bằng bước xích đạo vì sin/cos(f·lon) tuần hoàn 2π) nhưng
+không sửa được cực (0,4472): hai điểm sát nhau qua cực có lon lệch π
+bất kể tần số. Đây là phần 3D RoPE mua được mà chỉnh tần số 2D không
+mua được.
+
+**5. Đảo ngược số công bố: 81,5% không phải thừa toàn cầu.** Nếu
+"overlap" là tỉ lệ diện tích thừa toàn cầu ở diện tích patch cố định,
+81,5% → 1,3% hàm ý coverage trung bình 5,405 → 1,013, và cùng với
+patch chỉ giảm 36,1% thì diện tích mỗi patch phải giảm còn 0,293 lần.
+Mô hình hàng cos ở đây khớp −36,1% patch và ~1,3% thừa phía adjusted,
+nhưng legacy toàn cầu chỉ thừa 36,1% — con số 81,5% khớp hơn với vùng
+cực (86,7% ở băng 75–90°) hoặc một định nghĩa overlap khác (theo patch,
+theo cặp kề). Đọc số overlap phải hỏi: thừa trên vùng nào, trọng số
+theo diện tích hay theo patch.
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -833,10 +893,15 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   scalar/Lloyd/rotation/trellis 2D, offset none/causal/sealed/oracle,
   retrieval needle, kế toán bit hiệu dụng.
 - `benchmarks/bench_seal_kv.py` — 8 bảng sealed-block/offset/trellis ở trên.
-- `tests/` — 160 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/pano_patches.py` — điểm Fibonacci diện tích bằng nhau,
+  layout equirect/tangent legacy/tangent adjusted theo cos(vĩ độ),
+  đếm coverage theo băng vĩ độ, diện tích khối đặc/méo dạng đóng,
+  mã vị trí 2D so 3D, đảo ngược số overlap công bố.
+- `benchmarks/bench_pano_patches.py` — 8 bảng hình học patch cầu ở trên.
+- `tests/` — 199 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
   + 16 cluster-attention + 17 staged-search + 18 kv-precision
-  + 17 append-distortion).
+  + 17 append-distortion + 16 seal-kv + 23 pano-patches).
 
 ## Nguồn
 
@@ -896,3 +961,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   offset / giảm 6,6× ở 2-bit / throughput vLLM ×2,81–3,44 là của tác giả
   công bố; repo này chỉ mô phỏng cơ chế sealed-block/offset/trellis trên
   luồng key tổng hợp, không chạy LLM hay kernel nào.
+- PanoViT: Applying Spherical Geometry to Vision Transformers for
+  Efficient 360° Panoramic Understanding, arXiv:2612.27824 (nộp
+  17/12/2026). Số liệu overlap 81,5% → 1,3% / patch −36,1% là của tác
+  giả công bố; repo này chỉ mô phỏng hình học patch/mã vị trí trên mặt
+  cầu tổng hợp, không chạy ViT hay ảnh panorama nào.
