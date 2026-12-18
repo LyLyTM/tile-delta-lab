@@ -78,7 +78,31 @@ from .phase_moe import (
     simulate_scheduler,
 )
 
-__version__ = "0.5.0"
+from .decision_router import (
+    Case,
+    DecisionConfig,
+    DecisionMetrics,
+    Question,
+    abstain_by_score,
+    abstain_metrics,
+    apply_temperature,
+    attention_cost,
+    compress_state,
+    entropy,
+    evaluate as evaluate_decisions,
+    fit_temperature,
+    make_case,
+    make_projection,
+    margin,
+    optimal_threshold,
+    route_permutation_averaged,
+    route_separate,
+    route_shared,
+    softmax,
+    utilities_from_state,
+)
+
+__version__ = "0.6.0"
 
 __all__ = [
     "DetectorConfig",

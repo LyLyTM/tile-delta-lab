@@ -22,12 +22,13 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 60 test
+python3 -m unittest discover -s tests      # 74 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
 python3 benchmarks/bench_simplex_flow.py   # ~80 giây, bảng khôi phục posterior simplex
 python3 benchmarks/bench_phase_moe.py      # ~100 giây, bảng expert explosion theo pha
+python3 benchmarks/bench_decision_router.py # ~45 giây, bảng hiệu chuẩn/abstain decision router
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -304,6 +305,69 @@ tự tập trung vào expert hot). Nhưng gom pha + pool128 vẫn thắng ở m�
 mức (122,8→67,0) và regret ~0: hai cơ chế cộng dồn chứ không thay nhau.
 
 
+## v0.6.0 — Xác suất của decision model có dùng được không? (Nemotron Decision-style)
+
+NVIDIA Nemotron 3.5 Decision 8B (model card, 15/12/2026) là model quyết
+định không sinh văn bản: nhận state + câu hỏi + lựa chọn, trả xác suất từng
+lựa chọn trong một forward. Hai layout attention: *accuracy* (mỗi câu đọc
+lại state) và *throughput* (state mã hóa một lần dùng chung, state không
+thấy câu hỏi nên dự đoán có thể đổi). Hãng báo tốc độ; xác suất trả về có
+**hiệu chuẩn** đủ để abstain/định tuyến theo chi phí hay không là việc của
+người dùng. Module này tách đúng câu hỏi đó: bài toán quyết định tổng hợp
+có posterior thật đã biết (state tiềm ẩn 24 chiều, mỗi câu hỏi đọc 6 tọa độ,
+nhãn rút từ softmax utility thật), router mock đọc riêng vs đọc chung qua
+nút thắt hạng thấp + nhiễu state chung.
+
+**1. Đọc chung rẻ theo Q, đắt theo hạng nút thắt.** Chi phí attention bậc
+hai (state 4096 token, câu hỏi 128): Q=1 hai layout ngang nhau (tỉ lệ
+0,971), Q=8 đọc chung còn 0,148 (6,76×), Q=64 còn 0,045 (22,2×) — trần là
+Q khi state dài. Nhưng nén state xuống hạng 12/24 (kèm nhiễu mã hóa chung
+σ=0,35) làm accuracy 0,602 → 0,439, ECE 0,012 → 0,116; hạng 24 vẫn mất
+0,574 vì nhiễu chung. Layout throughput không miễn phí: nó đổi accuracy
+lấy hệ số Q, và xác suất của nó lệch hiệu chuẩn hơn hẳn.
+
+**2. Một nhiệt độ sửa gần hết lệch hiệu chuẩn — không đụng thứ hạng.**
+Nhân điểm số với hệ số tự tin 0,4–5,0: accuracy đứng yên ~0,61, ECE phình
+0,014 → 0,288 ở hệ số 5. Temperature scaling khớp trên tập validation
+(nhiệt độ khớp ≈ đúng hệ số đã nhân: 4,85 cho hệ số 5) kéo ECE về
+0,011–0,016 và Brier/NLL về mức gốc ở mọi hệ số. Hiệu chuẩn là bài toán
+một tham số — miễn là độ lệch thật sự là một hệ số thang toàn cục.
+
+**3. Ngưỡng abstain tối ưu theo chi phí đúng lý thuyết, nếu hiệu chuẩn.**
+Dự đoán khi (1−p)·C_lỗi ≤ C_abstain, tức p ≥ 1 − C_abstain/C_lỗi. Trên dữ
+liệu hiệu chuẩn, ngưỡng tối ưu thực nghiệm khớp lý thuyết trong ±0,03 ở
+mọi tỉ lệ chi phí thử (0,53/0,50; 0,82/0,80; 0,89/0,90; 0,99/0,98). Nhưng
+lệch hiệu chuẩn dời ngưỡng hiệu dụng trong im lặng: tự tin gấp 3 với
+ngưỡng danh nghĩa 0,80 cho coverage 0,657 thay vì 0,184, selective accuracy
+0,697 thay vì 0,892, chi phí kỳ vọng 0,267 thay vì 0,183 (+46%); thiếu tự
+tin 0,5 thì coverage sụp còn 0,017. Temperature scaling trước khi đặt
+ngưỡng khôi phục đúng cả ba số.
+
+**4. Ngưỡng max-prob cố định sụp theo số lựa chọn K.** Ngưỡng 0,80:
+coverage 0,510 ở K=2 → 0,192 (K=4) → 0,070 (K=8) → 0,011 (K=32), dù
+selective accuracy vẫn ~0,84–0,90. Entropy chuẩn hóa theo log K giữ
+coverage phẳng hơn (0,224 → 0,023) nhưng selective accuracy rơi ở K lớn
+(0,734); margin 0,5 giữ coverage cao nhất mọi K nhưng selective accuracy
+thấp nhất. Không tiêu chí nào chuyển nguyên vẹn qua K — ngưỡng phải khớp
+lại theo K và theo chi phí, không copy từ bài toán ít lựa chọn.
+
+**5. Lỗi tương quan chỉ cắn khi câu hỏi liên quan.** Câu hỏi độc lập về
+cùng state: P(cả 8 sai) đọc chung hạng 12 là 0,0158 so 0,0110 khi nhiễu
+độc lập cùng độ lớn — tương quan yếu vì mỗi câu đọc tọa độ khác nhau.
+Câu hỏi liên quan (cùng focus/prototype, kiểu diễn đạt lại một quyết
+định): P(cả 8 sai) **0,104** với nhiễu state chung so 0,059 nhiễu độc lập
+(gấp 1,76), độ lệch chuẩn accuracy theo lô 0,295 so 0,272. Accuracy từng
+câu không thấy rủi ro này; hỏi nhiều câu diễn đạt lại trên một lần mã hóa
+state chung không phải là nhiều phiếu độc lập.
+
+**6. Thiên vị vị trí: trung bình hoán vị sửa được, giá ×K.** Cộng bonus
+cho lựa chọn đầu tiên: bias 1,0 làm lựa chọn 0 được chọn 45,6% (ngẫu nhiên
+25%), accuracy 0,618 → 0,574, ECE 0,057; bias 2,0 accuracy còn 0,479.
+Trung bình xác suất qua K vòng dịch cyclic khôi phục accuracy 0,618–0,619
+ở mọi bias (ECE còn dư 0,029–0,087 vì trung bình xác suất tự nó làm mềm
+phân phối) — đúng giá K lần forward mà layout throughput cố tránh, nên
+chỉ đáng khi thiên vị vị trí đo được là thật.
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -333,8 +397,13 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   FCFS/gom pha/pool giới hạn, scheduler cửa sổ nhìn trước, mô hình latency
   nạp trọng số + đảo ngược số liệu công bố.
 - `benchmarks/bench_phase_moe.py` — 7 bảng expert explosion ở trên.
-- `tests/` — 60 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
-  + 14 simplex-flow + 12 phase-moe).
+- `tile_delta/decision_router.py` — bài toán quyết định tổng hợp có
+  posterior thật, router đọc riêng/đọc chung nút thắt hạng thấp, hiệu
+  chuẩn (ECE/Brier/NLL, temperature scaling), abstain theo chi phí, lỗi
+  tương quan, thiên vị vị trí + trung bình hoán vị.
+- `benchmarks/bench_decision_router.py` — 8 bảng hiệu chuẩn/abstain ở trên.
+- `tests/` — 74 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+  + 14 simplex-flow + 12 phase-moe + 14 decision-router).
 
 ## Nguồn
 
@@ -359,3 +428,9 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   distinct / −31,8% kernel latency / +7,3% throughput là của tác giả công
   bố; repo này chỉ mô phỏng tổ hợp routing/scheduling trên router tổng
   hợp, regret điểm router là proxy chất lượng chứ không phải perplexity.
+- NVIDIA Nemotron 3.5 Decision 8B, model card Hugging Face
+  (phát hành 15/12/2026,
+  https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16).
+  Kiến trúc hai layout accuracy/throughput là của hãng công bố; repo này
+  chỉ mô phỏng cơ chế hiệu chuẩn/abstain trên bài toán quyết định tổng
+  hợp, không chạy model thật.
