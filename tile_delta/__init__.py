@@ -260,7 +260,31 @@ from .shortlist_correction import (
     zipf_tail_mass,
 )
 
-__version__ = "0.14.0"
+from .null_expert import (
+    NullProfile,
+    Slot,
+    bucket_round,
+    calibrate_bias,
+    controller_trace,
+    dropped_value_fraction,
+    expert_route_counts,
+    implied_fixed_fraction,
+    latency_proxy,
+    make_slots,
+    mask_at_bias,
+    mask_oracle,
+    mask_per_token_cap,
+    mask_random,
+    null_fraction,
+    null_profile,
+    padded_capacity,
+    realized_share,
+    saving_at_null,
+    schedule_null_aware,
+    schedule_padded,
+)
+
+__version__ = "0.15.0"
 
 __all__ = [
     "DetectorConfig",

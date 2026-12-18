@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 215 test
+python3 -m unittest discover -s tests      # 236 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -37,6 +37,7 @@ python3 benchmarks/bench_append_distortion.py # ~50 giây, bảng méo quan sát
 python3 benchmarks/bench_seal_kv.py          # ~15 giây, bảng sealed-block/offset/trellis
 python3 benchmarks/bench_pano_patches.py     # ~30 giây, bảng hình học patch cầu
 python3 benchmarks/bench_shortlist_correction.py # ~10 giây, bảng sửa serial shortlist
+python3 benchmarks/bench_null_expert.py       # ~6 giây, bảng null expert MoE
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -894,6 +895,77 @@ Mean acceptance >12 tại N=256 hàm ý acceptance mỗi token α ≥ 0,923
 1%/5% hàm ý chi phí cố định 7,9%/4,0%; ở tỉ lệ 10% thì hàm ý âm — tức
 việc còn lại sau DSpruce phải dưới ~8,8% tổng thì 11,4× mới khả thi.
 
+## v0.15.0 — Null expert MoE: hiệu chỉnh bias, lịch null-aware (NuXS-style)
+
+NuXS (arXiv:2612.27681, 17/12/2026) thêm một hàng router "null" đầu ra 0
+vào MoE có sẵn (null-cycling), rồi làm kernel + expert parallelism nhận
+biết null: chỉ route thật mới được tính/cân bằng/truyền thông, shape
+tĩnh vẫn giữ cho CUDA Graph. Tác giả báo 50% null giảm latency lớp MoE
+35,2% training 32K token, 34,1–43,6% serving, so lý tưởng FLOPs 43,6%;
+mục tiêu 75% null, hàng null hiệu chuẩn đạt loss 0,49 so 0,90 khởi tạo 0.
+Module `tile_delta/null_expert.py` tách cơ chế trên token tổng hợp: mỗi
+token có nhu cầu ẩn (hỗn hợp dễ/khó), mỗi slot trong K=8 có giá trị biên
+thật (nhu cầu × decay theo slot × nhiễu), router thấy giá trị qua nhiễu
+dự đoán; slot thành null khi giá trị dự đoán dưới bias của hàng null.
+Giá trị bị bỏ là proxy chất lượng, không phải NTP loss.
+
+**1. Hiệu chỉnh là toàn bộ trò chơi ở điểm khởi đầu.** Bias=0 (zero-init)
+cho đúng 0% null — hàng null không bao giờ thắng slot có giá trị dự đoán
+dương. Bisection trên bias chạm đúng mục tiêu 25/50/75% (bias
+0,096/0,225/0,619): bias hiệu chuẩn chính là quantile của giá trị dự
+đoán, nên "hiệu chuẩn" rẻ — cái đắt là biết phân phối nào để hiệu chuẩn
+(mục 5).
+
+**2. Ở cùng tỉ lệ null, chọn đúng slot để bỏ quan trọng hơn tỉ lệ.**
+Giá trị thật bị bỏ: null 25/50/75% → calibrated 0,036/0,117/0,310,
+oracle (bỏ slot ít giá trị nhất thật) 0,030/0,105/0,285, cap cứng mỗi
+token giữ đều số slot 0,131/0,327/0,600, bỏ ngẫu nhiên ≈ đúng tỉ lệ
+null. Calibrated chỉ cách oracle 12–19% tương đối ở nhiễu dự đoán mặc
+định; cap cứng tệ gấp ~2,8 lần calibrated ở 50%.
+
+**3. Thích ứng thắng nhờ nhu cầu không đồng đều — và chỉ nhờ thế.**
+Nhu cầu gần đồng đều: calibrated 0,241 vs cap 0,327 (1,36×, phần thắng
+còn lại là decay theo slot). Mặc định dễ/khó lệch: 2,79×. Lệch mạnh
+(10% token khó gấp 30 lần): 0,063 vs 0,329 (5,20×). Null rơi đúng chỗ:
+ở 50%, token dễ null 73,8% slot, token khó 8,3%; slot đầu 29,1%, slot
+cuối 68,5%. Nhưng 15,5% token mất hết slot ở mục tiêu 50%, và 50,7% ở
+75% — lớp MoE thành identity cho nửa số token, điều loss 0,49 của tác
+giả phải gánh.
+
+**4. Nhiễu dự đoán là thuế chất lượng.** Null 50%: pred_noise
+0/0,25/0,45/0,8/1,5 → bỏ 0,105/0,109/0,117/0,143/0,216 (oracle 0,105).
+Dự đoán hoàn hảo = oracle; nhiễu gấp ~3 mặc định làm giá trị bị bỏ gấp
+đôi oracle. Hàng null chỉ tốt bằng khả năng router xếp hạng giá trị biên
+— huấn luyện tiếp (continued training của NuXS) chính là mua khả năng đó.
+
+**5. Bias hiệu chuẩn trôi theo phân phối.** Hiệu chuẩn ở nhu cầu gốc,
+áp lên phân phối nhu cầu ×2,4: null rơi 50% → 24,7% (tiết kiệm biến mất
+một nửa mà không ai báo). Bộ điều khiển tích phân trên log-bias khôi
+phục: gain 2,0 về 0,49 sau 4 batch; gain 0,6 còn 0,476 sau 10 batch;
+gain 4,0 vọt 0,569 ở batch 2 rồi dao động quanh mục tiêu. Hiệu chuẩn
+một lần là không đủ khi workload đổi — cần vòng điều khiển, và gain là
+đánh đổi tốc độ/dao động kinh điển.
+
+**6. Lịch: cân bằng route thật mới là phần khó, không phải bỏ null.**
+8192 token, null 50%, 64 expert/8 thiết bị: padded xử lý 81.920 slot
+(capacity factor 1,25) và truyền 65.536 payload bất kể null; null-aware
+xử lý 33.024, truyền 32.769. Nhưng khi expert phổ biến lệch (skew 0,8),
+phân vùng tĩnh cho tải max thiết bị 13.322 so mean 4.096 (3,25× —
+straggler ăn hết tiết kiệm), cân bằng LPT trên route thật kéo về 4.130;
+skew 1,2: tĩnh 18.203, cân bằng 4.711, còn padded bỏ tràn 25.865 route
+thật vì capacity tĩnh. Bucket static-shape phạt batch nhỏ: T=16 bucket
+1024 xử lý gấp 16 lần route thật, T=64 bucket 256 gấp 1,99×, T≥1024
+lãng phí ≤3% — khớp việc tác giả chỉ báo số đẹp ở ≥16 token và median
+87–95% lý tưởng ở ≥4K token.
+
+**7. Đảo ngược số công bố.** Null 50% mà lý tưởng FLOPs chỉ giảm 43,6%
+hàm ý 12,8% lớp MoE không co được (attention/norm/router). Training giảm
+35,2% = 80,7% của lý tưởng; serving FP8 34,1–39,6% = 78,2–90,8%, BF16
+39,3–43,6% = 90,1–100%. Trong proxy ở đây, null 50% giảm latency 43,5%
+so all-real chính xác nhưng 50,7% so baseline padded capacity-1,25 —
+baseline có padding làm % giảm vượt cả lý tưởng FLOPs, nên đọc % giảm
+phải hỏi baseline là gì.
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -966,11 +1038,16 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   đảo ngược acceptance/speedup.
 - `benchmarks/bench_shortlist_correction.py` — 8 bảng sửa serial shortlist
   ở trên.
-- `tests/` — 215 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/null_expert.py` — token nhu cầu dễ/khó, slot giá trị biên
+  thật + dự đoán nhiễu, hiệu chỉnh bias null, oracle/cap/random, trôi
+  phân phối + bộ điều khiển, lịch padded/null-aware + bucket + cân bằng
+  thiết bị, đảo ngược latency.
+- `benchmarks/bench_null_expert.py` — 8 bảng null expert ở trên.
+- `tests/` — 236 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
   + 16 cluster-attention + 17 staged-search + 18 kv-precision
   + 17 append-distortion + 16 seal-kv + 23 pano-patches
-  + 16 shortlist-correction).
+  + 16 shortlist-correction + 21 null-expert).
 
 ## Nguồn
 
@@ -1040,3 +1117,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   acceptance >12 tại N=256 / tăng tốc 11,4× là của tác giả công bố; repo
   này chỉ mô phỏng cơ chế shortlist/đuôi trên logits tổng hợp, không chạy
   drafter hay LLM nào.
+- NuXS: Efficient Execution of Adaptive-Compute MoEs,
+  arXiv:2612.27681 (nộp 17/12/2026). Số liệu giảm latency 35,2% /
+  34,1–43,6%, loss 0,49 vs 0,90 là của tác giả công bố; repo này chỉ
+  mô phỏng cơ chế hiệu chỉnh/lịch trên token tổng hợp, không chạy MoE
+  hay kernel nào.
