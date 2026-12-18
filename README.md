@@ -22,9 +22,10 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 22 test
+python3 -m unittest discover -s tests      # 34 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
+python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -122,6 +123,62 @@ anchor/candidate của TraCE ở đây là bảo hiểm chưa phải trả phí 
 anchor cục bộ, mà mô phỏng này chưa chạm tới.
 
 
+## v0.3.0 — Một tia, hai lớp vật: giới hạn rank-one (RayLift-style)
+
+RayLift (arXiv:2612.26376, 16/12/2026) chỉ ra Lift-Splat-Shoot gán bản sao
+feature trọng số vô hướng dọc mỗi tia camera nên biểu diễn mỗi tia hạng
+≤1: vật tiền cảnh và vật bị che khác lớp trên cùng tia không tách được bằng
+trọng số; RayLift học nhiều feature head mỗi tia + định tuyến optimal
+transport theo hình học (45,4 RayIoU Occ3D-nuScenes, 36,6 mIoU
+Occ3D-Waymo, hơn ALOcc 1,7/6,5 điểm — số liệu tác giả). Module
+`tile_delta/ray_lift.py` mô phỏng cơ chế đó trên tia tổng hợp: feature ảnh
+= prototype lớp tiền cảnh + `leak` × prototype lớp bị che + nhiễu, 6 lớp,
+mỗi ô 4.000 tia.
+
+**1. Rank-one là định lý, không phải chuyện chỉnh ngưỡng.** Trọng số vô
+hướng dương không đổi được argmax theo độ sâu: lớp bị che đúng 0,025
+(leak 0,3), đúng cả hai lớp 0,000. Leak tăng chỉ đổi *lớp nào thắng toàn
+tia*: leak 1,2 thì tiền cảnh sụp 0,290, bị che lên 0,698, cả hai vẫn
+0,000. Bias từng lớp cứu được tối đa phần của lớp được ưu ái (bị che
+0,165 ở tail 0,02 ≈ 1/6), không cứu theo tia.
+
+**2. Decoder phi tuyến biết độ sâu đọc được leak — nếu leak tồn tại.**
+Độ lớn trọng số cho biết đang ở độ sâu nào, nên decoder có thể đổi luật:
+tiền cảnh = lớp mạnh nhất, bị che = lớp mạnh thứ hai trong feature.
+Leak 0 → bị che 0,185 (đoán lớp thứ hai); leak 0,3 → 0,432; leak 0,5 →
+0,567, tiệm cận trần do nhiễu feature. Nhưng luật này giết tia cùng lớp
+(vật kéo dài theo chiều sâu): same_class 1,0 thì rank-one đúng 0,999 còn
+depth-aware đúng 0,000. Gate theo điểm lớp thứ hai (chỉ đổi lớp khi bằng
+chứng đủ mạnh) là núm vặn đánh đổi: same_class 0,5, gate 0,6 nâng đúng cả
+tia 0,219 → 0,479, nhưng cùng gate đó trên tia luôn khác lớp cắt 0,430 →
+0,149. Không biết tỉ lệ tia cùng lớp thì không chọn được gate.
+
+**3. Tia lân cận chỉ cứu khi đa số nhìn thấy lớp bị che.** Splat từ hàng
+xóm: tỉ lệ hàng xóm thấy trực tiếp lớp bị che 0,45 → bị che đúng 0,000;
+0,55 → 0,459; 0,65 → 1,000. Vách đá ở đa số, và tăng trọng số hàng xóm
+gấp 16 lần (0,25 → 4,0) ở tỉ lệ 0,3 vẫn 0,000 — khuếch đại đa số tiền
+cảnh ngang với thiểu số bị che. Đây là dạng số của câu trong paper:
+rank-one cần "biến thiên bổ sung từ các tia xung quanh", và biến thiên đó
+phải thắng được chính tiền cảnh.
+
+**4. Multi-head thắng đúng chỗ rank-one thua, và gãy ở routing.** Hai
+head + định tuyến Gaussian theo độ sâu lớp ước lượng: tiền cảnh 0,896 /
+bị che 0,902 / cả tia 0,807 (head nhiễu 0,35). Nhưng: nhiễu định tuyến
+0 → 5 bin cắt cả-tia 0,810 → 0,305; hai lớp cách nhau 1 bin chỉ còn
+0,181 (cách ≥4 bin: 0,818+); kernel định tuyến rộng 6 bin còn 0,309;
+nhiễu head 0,7 còn 0,331. Head ít hơn lớp thì lớp sâu nhất mất trắng
+(3 lớp/2 head: lớp 3 đúng 0,020); head thừa hơn lớp lại giúp lớp sâu
+nhất (2 lớp/4 head bị che 0,998) vì head trùng lớp trung bình hoá nhiễu
+— lợi ích ensemble, không phải biểu diễn. Chi phí: feature/routing tăng
+tuyến tính theo số head (4 head = 4× vector, 64 trọng số định tuyến/tia
+ở 16 bin), phần gộp voxel không đổi.
+
+**5. Lớp càng giống nhau, mọi decoder cùng sụp.** Prototype dùng chung
+thành phần corr 0,8: rank-one tiền cảnh 0,643, depth-aware bị che 0,237,
+multi-head cả tia 0,278 (corr 0: 0,807). Multi-head gỡ nút thắt *biểu
+diễn theo độ sâu*, không gỡ nút thắt *phân biệt lớp*.
+
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -140,7 +197,10 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
 - `tile_delta/trace_events.py` — luồng sự kiện tổng hợp + decoder
   ngưỡng/anchor/rescue/feedback, lọc mảnh, metric P/R/F1 theo sự kiện.
 - `benchmarks/bench_trace_events.py` — 7 bảng anchor/candidate ở trên.
-- `tests/` — 22 test hành vi (12 tile-diff + 10 trace-events).
+- `tile_delta/ray_lift.py` — tia tổng hợp hai lớp vật, decoder
+  rank-one/bias/hàng xóm/depth-aware/multi-head, mô hình chi phí lifting.
+- `benchmarks/bench_ray_lift.py` — 7 bảng rank-one vs multi-head ở trên.
+- `tests/` — 34 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift).
 
 ## Nguồn
 
@@ -151,3 +211,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   Event-Based Tiny Object Detection, arXiv:2612.28083 (nộp 17/12/2026).
   Số liệu IoU 89,61% / +10,59 điểm trên EV-UAV là của tác giả công bố;
   repo này chỉ mô phỏng cơ chế gán anchor/candidate trên luồng tổng hợp.
+- RayLift: Beyond Rank-One Lifting for 3D Occupancy Prediction,
+  arXiv:2612.26376 (nộp 16/12/2026). Số liệu 45,4 RayIoU / 36,6 mIoU là
+  của tác giả công bố; repo này chỉ mô phỏng giới hạn rank-one và định
+  tuyến multi-head trên tia tổng hợp, head ở đây là prototype lớp cộng
+  nhiễu (hào phóng hơn head học thật) nên số liệu là trần cơ chế.

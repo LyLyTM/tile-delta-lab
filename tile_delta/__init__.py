@@ -11,6 +11,20 @@ from .detector import (
     tile_grid,
 )
 from .scene import Frame, MovingObject, SceneConfig, default_objects, render_scene
+from .ray_lift import (
+    Ray,
+    RayConfig,
+    RayMetrics,
+    decode_multi_head,
+    decode_rank_one,
+    decode_rank_one_depth_aware,
+    decode_rank_one_neighbours,
+    evaluate_rays,
+    generate_rays,
+    lift_cost,
+    make_prototypes,
+    run_decoder,
+)
 from .trace_events import (
     DecodeConfig,
     Event,
@@ -25,7 +39,7 @@ from .trace_events import (
     link_anchors,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "DetectorConfig",
@@ -51,4 +65,16 @@ __all__ = [
     "evaluate_events",
     "generate_stream",
     "link_anchors",
+    "Ray",
+    "RayConfig",
+    "RayMetrics",
+    "decode_multi_head",
+    "decode_rank_one",
+    "decode_rank_one_depth_aware",
+    "decode_rank_one_neighbours",
+    "evaluate_rays",
+    "generate_rays",
+    "lift_cost",
+    "make_prototypes",
+    "run_decoder",
 ]
