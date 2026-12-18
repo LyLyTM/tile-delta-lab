@@ -188,7 +188,24 @@ from .append_distortion import (
     strategy_bits,
 )
 
-__version__ = "0.11.0"
+from .seal_kv import (
+    KeyStream,
+    effective_bits,
+    generate_keys,
+    hadamard,
+    lloyd_levels,
+    mse as seal_mse,
+    offset_estimates,
+    reconstruct as seal_reconstruct,
+    retrieval_accuracy,
+    scalar_quantize,
+    tail_fraction,
+    trellis_quantize,
+    trellis_subsets,
+    uniform_levels,
+)
+
+__version__ = "0.12.0"
 
 __all__ = [
     "DetectorConfig",

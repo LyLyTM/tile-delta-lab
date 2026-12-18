@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 160 test
+python3 -m unittest discover -s tests      # 176 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -34,6 +34,7 @@ python3 benchmarks/bench_cluster_attention.py # ~38 giây, bảng ước lượn
 python3 benchmarks/bench_staged_search.py  # ~18 giây, bảng tìm kiếm theo giai đoạn
 python3 benchmarks/bench_kv_precision.py   # ~10 giây, bảng nén KV hỗn hợp độ chính xác
 python3 benchmarks/bench_append_distortion.py # ~50 giây, bảng méo quan sát khi append
+python3 benchmarks/bench_seal_kv.py          # ~15 giây, bảng sealed-block/offset/trellis
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -710,6 +711,67 @@ gain tái phân bổ một bit) — khớp chế độ mean-like/share cao ở t
 không phải mọi workload.
 
 
+## v0.12.0 — Niêm phong block mới thấy offset (SealKV-style)
+
+SealKV (arXiv:2612.02036, 01/12/2026) chỉ mã hóa KV theo block đã đủ
+token (sealed block): niêm phong tách trellis encoding khỏi token mới
+nhất và lộ ra offset theo kênh dùng chung giữa token lân cận mà rotation
+không xóa được — trừ offset nâng cả 3 quantizer cũ tới +32 điểm retrieval
+GPT-OSS-120B; gần lossless từ 3 bit không hiệu chuẩn, 2 bit giảm KV
+6,6× mất 0,37 điểm Qwen3-14B, trellis ngắn hơn vẫn đủ tốt khi chạy
+online. Mô phỏng ở đây: luồng key tổng hợp 256 token × 16 kênh, offset
+theo kênh trôi chậm (random walk) + phần dư lệch thang lognormal;
+quantizer scalar uniform/Lloyd-Max/rotation Hadamard/trellis 2D Viterbi
+(rate đúng tuyệt đối: 1 bit branch + chỉ số trong subset) × xử lý offset
+không/causal running-mean/sealed block-mean/oracle, NMSE = MSE/phương sai
+phần dư, 6 seed/ô, scale từng kênh coi như đã lưu sẵn.
+
+**1. Offset là toàn bộ câu chuyện; rotation không trừ được nó.** 2-bit
+NMSE scalar 0,335 (không trừ) → 0,199 (causal) → 0,187 (sealed) → 0,191
+(oracle: sealed còn thắng oracle vì block-mean hấp thụ luôn trung bình
+phần dư của block, và nó được lưu nên hợp lệ). Rotation không trừ offset
+tệ nhất mọi quantizer (0,523) và nổ theo độ mạnh offset: offset
+0/1/2/4 cho rotation-none 0,179/0,247/0,523/2,234 trong khi scalar-sealed
+đứng yên 0,187 — năng lượng offset được rotation bảo toàn nguyên vẹn
+(định lý Parseval), chỉ bị trải đều ra mọi tọa độ rồi clip. Việc thật của
+rotation là cân thang kênh: lệch thang lognormal σ=0,5 rotation-sealed
+0,147 thắng scalar 0,185, nhưng σ=1,5 rotation sụp 0,406 (kênh áp đảo
+nuốt mọi tọa độ sau trộn) trong khi scalar/trellis đứng yên ~0,13–0,19
+nhờ scale từng kênh.
+
+**2. Trellis ngây thơ đúng rate không thắng Lloyd.** Phần dư Gaussian
+sạch 2-bit: scalar uniform NMSE 0,187, trellis 2D đầy đủ 0,130, Lloyd-Max
+hiệu chuẩn 0,116 — trellis thắng uniform không hiệu chuẩn 30% nhưng thua
+codebook hiệu chuẩn; gain trellis thật cần codebook tối ưu chung
+(shaping/entropy), không chỉ ràng buộc dãy. Trên luồng có offset+sealed:
+trellis 0,126 so Lloyd 0,113, scalar 0,187.
+
+**3. Trellis ngắn "thắng" là rò rate.** Cửa sổ trellis (reset state mỗi
+W cặp) NMSE: W=1 → 0,069, W=4 → 0,102, W=64 → 0,127, đầy đủ → 0,130.
+Nhưng reset state cho chọn tự do subset đầu block: rate hiệu dụng
+2 + 1/W bit — W=1 thực chất là quantizer 3-bit đội lốt 2-bit. Tuyên bố
+"trellis ngắn ít mất chất" chỉ kiểm chứng được khi tính cả bit state
+đầu; ở rate hiệu dụng bằng nhau, cửa sổ ngắn không còn lợi thế rõ.
+
+**4. Block càng nhỏ càng tốt cho MSE, càng đắt overhead.** Drift 0,02:
+block 8/32/64/256 NMSE 0,163/0,184/0,187/0,191 nhưng bit hiệu dụng
+4,00/2,50/2,25/2,06 (offset 16-bit/kênh/block). Drift mạnh 0,15 phạt
+block lớn rõ: 256 → 0,240. Causal thua sealed 6,5–14,7% (block 128→16):
+đó là giá của việc không được nhìn tương lai trong block. Đảo ngược số
+công bố: giảm 6,6× ở 2-bit hàm ý 2,424 bit hiệu dụng, ngân sách overhead
+0,424 bit/phần tử → block ≥ 38 token nếu offset lưu 16-bit/kênh; block
+64 cho 7,11×, block 32 chỉ 6,40× — con số 6,6× nằm đúng giữa, khớp
+block vài chục token.
+
+**5. Retrieval: trừ offset cứu scalar, rotation cứu lệch thang.** Needle
+2-bit, 32 kênh: lệch thang 0,5 exact 0,910, scalar-none 0,585 →
+scalar-sealed 0,860, rotation-sealed 0,945 (vượt exact nhờ co rút nhiễu
+phần dư); lệch thang 1,0 exact sụp 0,170 (vài kênh áp đảo chi phối dot
+product) nhưng rotation-sealed giữ 0,540, scalar-sealed 0,265. Thứ hạng
+retrieval không suy ra được từ NMSE: trellis NMSE tốt hơn scalar nhưng
+retrieval lệch thang 1,0 chỉ 0,190.
+
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -767,6 +829,10 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   hiện tại/partition/tương lai, phân bổ uniform/current/AOD/partition/
   oracle, bất biến lệch thang chung, tương quan codebook, đảo ngược KL.
 - `benchmarks/bench_append_distortion.py` — 8 bảng méo khi append ở trên.
+- `tile_delta/seal_kv.py` — luồng key offset trôi + lệch thang, quantizer
+  scalar/Lloyd/rotation/trellis 2D, offset none/causal/sealed/oracle,
+  retrieval needle, kế toán bit hiệu dụng.
+- `benchmarks/bench_seal_kv.py` — 8 bảng sealed-block/offset/trellis ở trên.
 - `tests/` — 160 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
   + 16 cluster-attention + 17 staged-search + 18 kv-precision
@@ -825,3 +891,8 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   arXiv:2612.27765 (nộp 17/12/2026). Số liệu KL giảm ~10–12% / giảm 4×
   lưu trữ KV là của tác giả công bố; repo này chỉ mô phỏng cơ chế
   partition-mass trên block lịch sử tổng hợp, không chạy LLM nào.
+- SealKV: Accurate Low-Bit KV Compression for Faster LLM Inference,
+  arXiv:2612.02036 (nộp 01/12/2026). Số liệu +32 điểm retrieval nhờ trừ
+  offset / giảm 6,6× ở 2-bit / throughput vLLM ×2,81–3,44 là của tác giả
+  công bố; repo này chỉ mô phỏng cơ chế sealed-block/offset/trellis trên
+  luồng key tổng hợp, không chạy LLM hay kernel nào.
