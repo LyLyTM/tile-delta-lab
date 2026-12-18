@@ -109,6 +109,24 @@ from .cluster_attention import (
     rank_clusters,
     retrieval_sweep,
 )
+from .staged_search import (
+    SearchConfig,
+    SearchResult,
+    beam_search,
+    beam_tokens,
+    best_of_n,
+    bon_tokens,
+    child_quality,
+    complete_from_prefix,
+    evaluate as evaluate_search,
+    expected_single_accuracy,
+    internal_signal,
+    scoring_share,
+    sigmoid,
+    staged_search,
+    staged_tokens,
+    true_prefix_value,
+)
 from .decision_router import (
     Case,
     DecisionConfig,
@@ -133,7 +151,7 @@ from .decision_router import (
     utilities_from_state,
 )
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "DetectorConfig",

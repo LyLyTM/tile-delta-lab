@@ -22,7 +22,7 @@ cycles, camera jitter, slow and faint objects, tile size and halo.*
 ## Chạy
 
 ```bash
-python3 -m unittest discover -s tests      # 108 test
+python3 -m unittest discover -s tests      # 125 test
 python3 benchmarks/bench_tile_delta.py     # ~2 phút, bảng tile-diff
 python3 benchmarks/bench_trace_events.py   # ~16 giây, bảng anchor/candidate
 python3 benchmarks/bench_ray_lift.py       # ~34 giây, bảng rank-one/multi-head
@@ -31,6 +31,7 @@ python3 benchmarks/bench_phase_moe.py      # ~100 giây, bảng expert explosion
 python3 benchmarks/bench_decision_router.py # ~45 giây, bảng hiệu chuẩn/abstain decision router
 python3 benchmarks/bench_reanchor.py        # ~20 giây, bảng tái neo thích ứng DARC-style
 python3 benchmarks/bench_cluster_attention.py # ~38 giây, bảng ước lượng attention cụm bậc hai
+python3 benchmarks/bench_staged_search.py  # ~18 giây, bảng tìm kiếm theo giai đoạn
 ```
 
 ## Kết quả chính (scene 192×144, 3 vật chuyển động, 240 khung, seed cố định)
@@ -505,6 +506,71 @@ fetch 5/10/15% token thì phần chi phí cố định hàm ý là 14,0% /
 9,2% / 3,9% — trần Amdahl nằm ở phần không bỏ qua được, như mọi
 sparse attention.
 
+## v0.9.0 — Tìm kiếm theo giai đoạn và đáp án mốc (Inference Scaling-style)
+
+Inference Scaling (arXiv:2612.27736, 17/12/2026) tổ chức sinh theo
+giai đoạn: mỗi giai đoạn mở rộng tiền tố ứng viên song song, hoàn
+thiện thử (base completion) để chấm và cắt nhánh yếu giữa chừng, và
+giữ lại một đáp án hoàn chỉnh đã chấm làm mốc chống trôi đa giai
+đoạn — chỉ dùng điểm toàn đáp án (verifier/reward/tín hiệu nội tại),
+không huấn luyện. Tác giả báo hơn Best-of-N/Beam Search/Suffix MH
+trên 7 benchmark toán/code/khoa học với model mở 1,5B–35B, +tối đa
+18,3 điểm phần trăm toán thi đấu chỉ bằng tín hiệu nội tại. Repo mô
+phỏng cơ chế trên cây suy luận tổng hợp có ground truth: đáp án là
+đường qua 4 segment, mỗi tiền tố có chất lượng ẩn q (tương quan
+cha–con 0,7), đáp án hoàn chỉnh đúng với xác suất sigmoid(1,6y−0,8)
+(accuracy một đáp án 0,366), điểm reward quan sát được là y + nhiễu
+σ=0,5; hoàn thiện từ tiền tố giai đoạn s cho y tương quan √(s/4) với
+q. Ngân sách tính bằng segment đã sinh, 2.000 bài/ô.
+
+**1. Staged thắng Best-of-N ở mọi ngân sách, nhưng beam thắng staged
+khi tín hiệu tiền tố rẻ và đáng tin.** Ngân sách ~64 segment:
+Best-of-N-16 là 0,805, staged 4×2 (rộng 4, 2 base completion/tiền
+tố) là **0,852**, beam 4×4 xếp hạng bằng tín hiệu nội tại tương quan
+0,7 với chất lượng thật là **0,884** ở chỉ 52 segment — tín hiệu rẻ
+không tốn segment hoàn thiện nên beam mua được nhiều nhánh hơn.
+Nhưng lợi thế đó mong manh theo độ thẳng hàng của tín hiệu: tương
+quan 1,0/0,7/0,4/0,0/−0,4 cho beam 0,922/0,884/0,842/0,765/**0,624**
+— điểm giao với staged nằm quanh tương quan ~0,45, và tiền tố đánh
+lừa (trông hay, kết dở, tương quan âm) kéo beam xuống dưới cả
+Best-of-N, trong khi staged không đổi vì nó chỉ tin điểm toàn đáp
+án. Đó đúng là tuyên bố của paper: whole-response score là tín hiệu
+duy nhất không cần giả định tiền tố trông-hay-thì-tốt.
+
+**2. Đáp án mốc là nửa giá trị của thuật toán, và giá trị tăng theo
+số giai đoạn.** Bỏ mốc (chỉ lấy đáp án tốt nhất của giai đoạn cuối):
+4 giai đoạn accuracy 0,852 → **0,747**; 8 giai đoạn 0,804 →
+**0,583**, tệ hơn cả Best-of-N cùng ngân sách (0,757) — cắt tỉa giữa
+chừng mà không giữ mốc là trôi đa giai đoạn đúng nghĩa: mỗi lần cắt
+sai 45% số giai đoạn (p-regret trung bình 0,052/giai đoạn) và lỗi
+cộng dồn. Mốc được trả về thật trong 64% bài ở 4 giai đoạn, 85% ở
+8 giai đoạn. Ở 1 giai đoạn staged thoái hóa thành Best-of-N
+(0,806 so 0,802) — không có giai đoạn thì không có gì để giữ.
+
+**3. Rộng thắng sâu: base completion là chi phí, không phải miễn
+phí.** Chấm tiền tố ăn 60–92% ngân sách staged (cấu hình 4×2: 75%).
+Quanh 60 segment: rộng 6×1 completion là 0,849, 4×2 là 0,852, 3×3
+là **0,860**, 2×4 là 0,812 — tăng completion/tiền tố cắt p-regret
+từ 0,089 xuống 0,017 (cắt tỉa chính xác hơn hẳn) nhưng accuracy
+vẫn rơi vì ngân sách bị ăn hết vào chấm điểm, còn ít nhánh để khám
+phá và ít đáp án hoàn chỉnh trong hồ mốc. Điểm ngọt nằm ở 2–3
+completion/tiền tố; chấm kỹ hơn là tự hại ở ngân sách cố định.
+
+**4. Nhiễu reward và độ bền tiền tố đặt trần cho mọi chiến lược.**
+Nhiễu điểm toàn đáp án σ=0/0,5/1/2: staged 0,899/0,852/0,748/0,622,
+Best-of-N 0,860/0,805/0,712/0,568 — khoảng cách staged–BoN giữ
+nguyên ~+0,04–0,05 mọi mức nhiễu (cơ chế không phụ thuộc chất lượng
+verifier, chỉ trần tuyệt đối phụ thuộc). Beam bền nhiễu nhất
+(0,742 ở σ=2) vì phần lớn xếp hạng của nó không đi qua reward.
+Độ bền cha–con ρ=0/0,4/0,7/0,95: staged 0,832/0,852/0,852/0,793,
+beam 0,822/0,865/0,884/0,779, Best-of-N đứng yên ~0,805 (kiểm chứng
+mô hình) — tiền tố quá bền thì các nhánh con gần như giống nhau,
+cắt tỉa thành chọn nhiễu (prune-error 0,40 → 0,56) và mọi tìm kiếm
+theo giai đoạn mất đất. Trần xếp hạng tiền tố hoàn hảo (oracle giá
+trị thật) là 0,917 cho beam 4×4: tín hiệu nội tại tương quan 0,7 đã
+lấy 0,884, phần còn lại không mua được bằng tín hiệu tốt hơn mà
+phải mua bằng ngân sách.
+
 ## Giới hạn
 
 Scene tổng hợp: vật chữ nhật tương phản đều, nền vân cố định, nhiễu
@@ -548,9 +614,13 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   nhất/bậc hai đường chéo/đầy đủ, truy xuất hybrid, mô hình chi phí
   byte + đảo ngược speedup.
 - `benchmarks/bench_cluster_attention.py` — 8 bảng ước lượng cụm ở trên.
-- `tests/` — 108 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
+- `tile_delta/staged_search.py` — cây suy luận tổng hợp có chất lượng ẩn,
+  Best-of-N/beam tín hiệu nội tại/staged base-completion + đáp án mốc,
+  kế toán ngân sách segment, prune-error/p-regret.
+- `benchmarks/bench_staged_search.py` — 8 bảng tìm kiếm theo giai đoạn ở trên.
+- `tests/` — 125 test hành vi (12 tile-diff + 10 trace-events + 12 ray-lift
   + 14 simplex-flow + 12 phase-moe + 14 decision-router + 18 reanchor
-  + 16 cluster-attention).
+  + 16 cluster-attention + 17 staged-search).
 
 ## Nguồn
 
@@ -592,3 +662,7 @@ chạm hộp vật — chưa đo chất lượng token sau khi append.
   30%/80%, latency −81,7%, throughput +67% là của tác giả công bố;
   repo này chỉ mô phỏng cơ chế ước lượng cụm trên key tổng hợp,
   không chạy LLM hay kernel GPU nào.
+- Inference Scaling, arXiv:2612.27736 (nộp 17/12/2026). Số liệu hơn
+  Best-of-N/Beam/Suffix MH và +18,3 điểm toán thi đấu là của tác giả
+  công bố; repo này chỉ mô phỏng cơ chế tìm kiếm theo giai đoạn trên
+  cây suy luận tổng hợp, không chạy LLM nào.
